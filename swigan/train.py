@@ -340,6 +340,7 @@ def main(cfg: DictConfig) -> None:
             generator_masked_norm=train_cfg.get("generator_masked_norm", True),
             critic_on_padded_canvas=train_cfg.get("critic_on_padded_canvas", False),
             diff_augment_on_region=train_cfg.get("diff_augment_on_region", False),
+            critic_mask_pyramid=train_cfg.get("critic_mask_pyramid", True),
             ensemble_size=int(train_cfg.get("ensemble_size", 1)),
         )
         # Save the input_statistics

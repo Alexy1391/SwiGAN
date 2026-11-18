@@ -1,12 +1,12 @@
-experiment_name: "swigan_limousin_batch_size_64"
+experiment_name: "swigan_grand_est_400ep_nomask"
 
 dataset:
-  filepath: "Outputs/rcp_8.5/Limousin/data_train.parquet"
+  filepath: "Outputs/rcp_8.5/Grand Est/data_train.parquet"
   # Chronological splits shipped as separate files: train 1960-2021, val 2022-2023,
   # test 2024-2025. Set both to null to fall back to splitting `filepath` with
   # train_ratio/val_ratio below, which is what the legacy "Grand Est/" layout needs.
-  val_filepath: "Outputs/rcp_8.5/Limousin/data_val.parquet"
-  test_filepath: "Outputs/rcp_8.5/Limousin/data_test.parquet"
+  val_filepath: "Outputs/rcp_8.5/Grand Est/data_val.parquet"
+  test_filepath: "Outputs/rcp_8.5/Grand Est/data_test.parquet"
   # The splits are contiguous, so seed val/test with the last `input_steps` months of the
   # preceding split as SWI history. Those months are only ever fed as context and are never
   # scored, so the 24-month val and test splits yield 24 samples instead of 16.
@@ -33,7 +33,7 @@ dataset:
   # (35, 20) has the same cell count as (20, 35) and trains on scrambled, striped maps.
   # The generator pads any grid up to 48x48 internally; the critics are fully
   # convolutional and derive their tile grid from this size.
-  map_dimensions: (20, 18)
+  map_dimensions: (36, 44)
   x_dim_column: null
   y_dim_column: null
 
@@ -46,7 +46,7 @@ train:
   val_ratio: 0.04
   batch_size: 64
   input_steps: 8
-  num_epochs: 250
+  num_epochs: 400
   noise_dim: 32
   encoder_channels: [64, 128, 256, 256, 256]
   decoder_channels: [256, 256, 256, 128, 64]
@@ -143,14 +143,14 @@ train:
   # Feed the region mask to the critic trunk as an extra input channel. Real and fake share
   # it per sample, so it carries no label; it tells padding apart from a cell whose
   # standardized value happens to be 0.
-  critic_mask_channel: true
+  critic_mask_channel: false
   # "instancenorm" is the masked InstanceNorm2d; null drops normalization from the critic
   # (spectral norm stays), which is the WGAN-GP authors' recommendation and an ablation
   # worth running: it removes the padding-fraction dependence entirely.
   critic_normalization: "instancenorm"
   # Feed the region mask to the generator as an extra input channel. Without it the coast is
   # only visible as "every channel is exactly 0", and 0 is the standardized mean.
-  generator_mask_channel: true
+  generator_mask_channel: false
   # Take the generator's normalization statistics over the region's cells too: its 37
   # BatchNorms, the global average pool inside its 10 scSE channel gates, and a re-zeroing of
   # every block's padding. Off, BatchNorm averages the whole 48x48 canvas -- 94% padding on
@@ -167,7 +167,7 @@ train:
   # outside the mask there is nothing -- true of the sea, and of any mask meaning "the cells
   # this run has data for"; not of a Grand Est mask whose outside is French land in another
   # file.
-  generator_masked_norm: true
+  generator_masked_norm: false
   # Score the critics on the 48x48 canvas the generator pads to, region at the same offset,
   # instead of on the native grid. Not the same computation: on the native grid every window
   # that hangs off the grid's edge is dropped at every level, so Corse's 23x11 reaches the
@@ -177,7 +177,7 @@ train:
   # round scored on. DiffAugment's translation and cutout scale with the map, so on the
   # canvas they are 20% / 30% of 48 rather than of the region -- unless the switch below
   # takes them off the map and onto the region.
-  critic_on_padded_canvas: true
+  critic_on_padded_canvas: false
   # Size and place DiffAugment's translation and cutout on the region's bounding box rather
   # than on the map the critics are handed. On a native grid the two are the same thing, so
   # this only bites together with `critic_on_padded_canvas`: there the stock policy shifts
@@ -187,7 +187,11 @@ train:
   # drawn over the island rather than over the canvas, which puts both the size and the hit
   # rate back where every Grand Est round had them. false is the stock policy and reproduces
   # rounds 1-12 exactly.
-  diff_augment_on_region: true
+  diff_augment_on_region: false
+  # Mask pyramid on the critic path: masked trunk norms and MiniBatch Discrimination, the
+  # coverage-weighted tile mean, coverage-weighted feature matching and the gradient penalty
+  # projected onto the region. false runs the critics unmasked, as the 1500-epoch run did.
+  critic_mask_pyramid: false
   num_workers: 12
 
 # Free-running rollout of the val split, scored at the end of every validation epoch and of

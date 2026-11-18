@@ -112,6 +112,7 @@ class TTTSWIGAN(LightningModule):
         generator_masked_norm: bool = True,
         critic_on_padded_canvas: bool = False,
         diff_augment_on_region: bool = False,
+        critic_mask_pyramid: bool = True,
         ensemble_size: int = 1,
     ) -> None:
         """Initialize the input arguments.
@@ -292,6 +293,12 @@ class TTTSWIGAN(LightningModule):
                 which on Corse's 23x11 island removes more than half of it on 6.2% of
                 draws against a 15% ceiling on the native grid. See
                 :func:`modules.masking.diff_augment_with_mask`.
+            critic_mask_pyramid: Whether the critics take their statistics and reductions
+                over the region: the trunk's masked norms and MiniBatch Discrimination, the
+                coverage-weighted tile mean, the feature-matching weights and the gradient
+                penalty's projection onto the region. False runs the whole critic path
+                unmasked -- every cell, padding included, counts -- which is what the
+                critics computed before modules.masking existed (the 1500-epoch run).
             ensemble_size: Generator samples drawn per input in the generator step. 1 is
                 every round so far. With "crps" or "energy" it must be at least 2 -- the
                 spread term needs a pair -- and 4 is the working value: the K samples run
@@ -464,6 +471,18 @@ class TTTSWIGAN(LightningModule):
             three feature lists for feature matching, and the coverage pyramid.
 
         """
+        if not self.hparams.get("critic_mask_pyramid", True):
+            base, features_base = self.base_critic(maps, None)
+            patch, features_patch = self.patch_critic(base, weight=None)
+            frame, features_frame = self.frame_critic(base, weight=None)
+            return {
+                "patch": patch,
+                "frame": frame,
+                "features_base": features_base,
+                "features_patch": features_patch,
+                "features_frame": features_frame,
+                "levels": None,
+            }
         levels = mask_pyramid(mask, len(self.base_critic.blocks))
         base, features_base = self.base_critic(maps, mask)
         patch, features_patch = self.patch_critic(base, weight=levels[-1])
@@ -478,7 +497,7 @@ class TTTSWIGAN(LightningModule):
         }
 
     @staticmethod
-    def patch_scalar(scores: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    def patch_scalar(scores: torch.Tensor, weight: torch.Tensor | None) -> torch.Tensor:
         """One patch score per sample.
 
         Under "mean" aggregation the head returns the tile grid and this is Eq. 3.5's mean
@@ -496,14 +515,14 @@ class TTTSWIGAN(LightningModule):
             A tensor of shape (batch_size,).
 
         """
-        if scores.dim() == 4:
+        if scores.dim() == 4 and weight is not None:
             return masked_mean(scores, weight, dims=(1, 2, 3))
         return scores.flatten(1).mean(dim=1)
 
     @staticmethod
-    def valid_patch_scores(scores: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    def valid_patch_scores(scores: torch.Tensor, weight: torch.Tensor | None) -> torch.Tensor:
         """Flatten the patch scores, keeping only the tiles with data under them."""
-        if scores.dim() == 4:
+        if scores.dim() == 4 and weight is not None:
             return scores[(weight > 0).expand_as(scores)]
         return scores.flatten()
 
@@ -670,13 +689,18 @@ class TTTSWIGAN(LightningModule):
         interpolated = (
             interpolated.clone().detach().requires_grad_(True)
         )  # Make it a leaf tensor with grad
-        levels = mask_pyramid(mask, len(self.base_critic.blocks))
-        base_output, _ = self.base_critic(interpolated, mask)
+        use_mask = self.hparams.get("critic_mask_pyramid", True)
+        if use_mask:
+            tile_weight = mask_pyramid(mask, len(self.base_critic.blocks))[-1]
+            base_output, _ = self.base_critic(interpolated, mask)
+        else:
+            tile_weight = None
+            base_output, _ = self.base_critic(interpolated, None)
         if critic_type == "patch":
-            d_interpolated, _ = self.patch_critic(base_output, weight=levels[-1])
+            d_interpolated, _ = self.patch_critic(base_output, weight=tile_weight)
             lambda_penalty = self.hparams.lambda_penalty_patch
         elif critic_type == "frame":
-            d_interpolated, _ = self.frame_critic(base_output, weight=levels[-1])
+            d_interpolated, _ = self.frame_critic(base_output, weight=tile_weight)
             lambda_penalty = self.hparams.lambda_penalty_frame
         else:
             raise RuntimeError(
@@ -688,9 +712,11 @@ class TTTSWIGAN(LightningModule):
         # frame output, so it constrains the patch critic more tightly than the loss does.
         # The frame head and "learned" aggregation emit one scalar, on which both agree.
         if self.hparams.gradient_penalty_reduction == "mean" or d_interpolated.dim() != 4:
-            scalar_output = self.patch_scalar(d_interpolated, levels[-1]).sum()
+            scalar_output = self.patch_scalar(d_interpolated, tile_weight).sum()
+        elif tile_weight is None:
+            scalar_output = d_interpolated.sum()
         else:
-            scalar_output = (d_interpolated * (levels[-1] > 0)).sum()
+            scalar_output = (d_interpolated * (tile_weight > 0)).sum()
         gradients = autograd.grad(
             outputs=scalar_output,
             inputs=interpolated,
@@ -700,7 +726,9 @@ class TTTSWIGAN(LightningModule):
         )[0]
 
         # Project onto the region before taking the norm.
-        gradients = (gradients * mask).view(batch_size, -1)
+        if use_mask:
+            gradients = gradients * mask
+        gradients = gradients.reshape(batch_size, -1)
         gradient_penalty = lambda_penalty * ((gradients.norm(2, dim=-1) - 1) ** 2).mean()
         return gradient_penalty
 
@@ -808,23 +836,23 @@ class TTTSWIGAN(LightningModule):
         # data under one and padding under the other; the union of the two coverages
         # counts it.
         num_blocks = len(self.base_critic.blocks)
-        union = [
-            torch.maximum(weight_fake, weight_real)
-            for weight_fake, weight_real in zip(fake["levels"], real["levels"], strict=True)
-        ]
+        if fake["levels"] is None:
+            base_weights = patch_weights = frame_weights = None
+        else:
+            union = [
+                torch.maximum(weight_fake, weight_real)
+                for weight_fake, weight_real in zip(fake["levels"], real["levels"], strict=True)
+            ]
+            base_weights = union[1 : num_blocks + 1]
+            patch_weights = [union[-1]] * len(fake["features_patch"])
+            frame_weights = [union[-1]] * len(fake["features_frame"])
         feature_loss = self.hparams.feature_matching_weight * (
-            self.compute_feature_loss(
-                fake["features_base"], real["features_base"], union[1 : num_blocks + 1]
+            self.compute_feature_loss(fake["features_base"], real["features_base"], base_weights)
+            + self.compute_feature_loss(
+                fake["features_patch"], real["features_patch"], patch_weights
             )
             + self.compute_feature_loss(
-                fake["features_patch"],
-                real["features_patch"],
-                [union[-1]] * len(fake["features_patch"]),
-            )
-            + self.compute_feature_loss(
-                fake["features_frame"],
-                real["features_frame"],
-                [union[-1]] * len(fake["features_frame"]),
+                fake["features_frame"], real["features_frame"], frame_weights
             )
         )
 
@@ -834,7 +862,9 @@ class TTTSWIGAN(LightningModule):
         # The four additive terms are returned separately as well as summed, so
         # ``utils.generator_gradient`` can differentiate each one without re-deriving
         # this forward path.
-        patch_term = -self.patch_scalar(fake["patch"], fake["levels"][-1]).mean()
+        patch_term = -self.patch_scalar(
+            fake["patch"], None if fake["levels"] is None else fake["levels"][-1]
+        ).mean()
         frame_term = -torch.mean(fake["frame"])
         loss_generator = patch_term + frame_term + pixel_distance_loss + feature_loss
 
@@ -903,7 +933,10 @@ class TTTSWIGAN(LightningModule):
 
         real = self.critic_forward(target_maps, mask_real)
         fake = self.critic_forward(fake_imgs, mask_fake)
-        weight_real, weight_fake = real["levels"][-1], fake["levels"][-1]
+        if real["levels"] is None:
+            weight_real = weight_fake = None
+        else:
+            weight_real, weight_fake = real["levels"][-1], fake["levels"][-1]
         patch_critic_real = self.patch_scalar(real["patch"], weight_real)
         patch_critic_fake = self.patch_scalar(fake["patch"], weight_fake)
         frame_critic_real, frame_critic_fake = real["frame"], fake["frame"]
