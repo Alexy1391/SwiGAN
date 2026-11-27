@@ -121,7 +121,10 @@ def recalibrate_on_training_split(
     See :mod:`utils.batchnorm_recalibration`. The split is standardized against the saved
     ``train_dataset_statistics.npz`` rather than statistics recomputed from the file, as training
     standardized it, and a file from another region is refused on its mask. ``recalibration``
-    None keeps the checkpoint's stored statistics.
+    None keeps the checkpoint's stored statistics. ``recalibration.years`` ([first, last],
+    inclusive, null = open) cuts the file down to the training years when ``dataset.split_years``
+    ended the training split before the end of ``filepath``, so the statistics are taken on the
+    same months training used; null reads the whole file.
     """
     if not recalibration:
         return
@@ -130,6 +133,8 @@ def recalibrate_on_training_split(
     from swigan.train import load_rasters
 
     filepath = recalibration["filepath"]
+    years_cfg = recalibration.get("years")
+    years = None if not years_cfg else tuple(None if y is None else int(y) for y in years_cfg)
     hint = (
         "Point 'model.batchnorm_recalibration.filepath' at the training split of the "
         "checkpoint's own region."
@@ -145,6 +150,7 @@ def recalibrate_on_training_split(
             map_width=map_width,
             x_dim_col=dataset_cfg["x_dim_column"] if dataset_cfg["x_dim_column"] else "x",
             y_dim_col=dataset_cfg["y_dim_column"] if dataset_cfg["y_dim_column"] else "y",
+            years=years,
         )
     except ValueError as err:
         # What another region's file looks like: not one month fits the checkpoint's grid.

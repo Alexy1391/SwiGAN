@@ -16,7 +16,9 @@ not agree exactly on the same window; this one is the protocol training should b
 Inference only. Run with the training config's overrides plus the checkpoint:
 
     .venv/bin/python utils/rollout_score.py \
-        train.checkpoint_path=<run>/checkpoints/last.ckpt
+        train.checkpoint_path=<run>/checkpoints/best.ckpt
+
+(``last.ckpt`` for a run trained before ``best.ckpt`` was exported.)
 
 ``rollout.num_members``, ``rollout.noise_std``, ``rollout.seed`` and ``rollout.num_steps`` are
 read from the same ``rollout`` section training uses, and the generator's BatchNorm is
@@ -52,7 +54,7 @@ def main(cfg: DictConfig) -> None:
     if not checkpoint_path:
         raise SystemExit(
             "Set 'train.checkpoint_path' to the checkpoint to score, e.g. "
-            "train.checkpoint_path=<run>/checkpoints/last.ckpt"
+            "train.checkpoint_path=<run>/checkpoints/best.ckpt"
         )
 
     device = "cuda:0" if torch.cuda.is_available() else "cpu"

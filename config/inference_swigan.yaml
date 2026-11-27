@@ -27,6 +27,9 @@ dataset:
 model:
   # Point these at the run trained on the rcp_8.5 data. Checkpoints from the legacy 44x37
   # runs are not loadable here: different input channels and a different output crop.
+  # Use <run>/checkpoints/best.ckpt -- the checkpoint selected on the validation monitor
+  # (val/rollout_rmse over 2022-2023), see checkpoints/best_checkpoint.json. Runs trained before
+  # that export existed only have last.ckpt, the last epoch's weights, as below.
   checkpoint_path: "swigan_bretagne_batch_size_64/2026-09-28_10-14-20/checkpoints/last.ckpt"
   train_dataset_statistics_path: "swigan_bretagne_batch_size_64/2026-09-28_10-14-20/train_dataset_statistics.npz"
   saving_path: "Outputs/inference_bretagne_rcp85"
@@ -56,6 +59,10 @@ model:
   # different normalization. null keeps the stored statistics.
   batchnorm_recalibration:
     filepath: "Outputs/rcp_8.5/Bretagne/data_train.parquet"
+    # Calendar years of `filepath` to recalibrate on, [first, last] inclusive, null = open.
+    # The training split's years: null while it is the whole of data_train.parquet (1960-2021,
+    # the default `dataset.split_years`); set it if `split_years.train` ends earlier.
+    years: null
     # The training batch size: the running variance averages within-batch variances.
     batch_size: 64
     num_passes: 1

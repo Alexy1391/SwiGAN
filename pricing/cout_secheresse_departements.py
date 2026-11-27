@@ -98,6 +98,37 @@ fréquence prend le h de son propre indice. Chaque tirage a
 posteriori donne un coût : le script imprime la moyenne et l'intervalle à
 90 %. --plafond-s ramène l'intensité au maximum observé à l'estimation.
 
+TABLE DES PARAMÈTRES (--parametres, --freeze)
+---------------------------------------------
+Chaque run réécrit output/parametres_cout_communes.csv, une ligne par commune,
+avec les paramètres de
+
+    C_ct = tau_ct × Σ_m (t_m × p_d × S_m) × h_ct / h̄,
+    tau_ct = min(tau_c × g_ct / ḡ_c, tau_max)
+
+  p_d                     prix au m² appliqué à la commune (celui de son département)
+  tau_c, tau_max          taux de destruction et son plafond
+  t_m                     t_m moyen de la commune pondéré par la surface :
+                          Σ_m t_m × p_d × S_m = t_m × p_d × surface_plancher_m2
+  g_sur_gbar_<an>_<var>   g_ct / ḡ_c, moyenne a posteriori, variante de fréquence <var>
+  h_sur_hbar_<an>_<var>   h_ct / h̄, moyenne a posteriori, variante de sévérité <var>
+Colonnes informatives, toujours recalculées : dep, libelle_commune, n_maisons,
+surface_plancher_m2, cout_si_reconnue (C_c sans intensité, tau_c plafonné à tau_max).
+
+La table peut être retouchée dans un tableur (CSV Excel français à point-virgule
+et virgule décimale accepté, « 10 % » lu 0,10). Au run suivant, une valeur est
+reprise au lieu d'être recalculée si elle est figée :
+  - colonne freeze à 1 : toute la ligne est figée ;
+  - --freeze seul : toute la table ; --freeze p_d tau_max ... : ces paramètres,
+    pour toutes les communes (g_sur_gbar et h_sur_hbar valent pour toutes leurs
+    colonnes d'année et de variante).
+Une case figée vide est recalculée. Un g_ct / ḡ_c ou h_ct / h̄ figé fixe la moyenne
+a posteriori : les tirages de la commune sont multipliés par valeur figée / moyenne
+recalculée, l'intervalle à 90 % garde leur dispersion. Les colonnes g et h d'années
+ou de variantes absentes du run sont reportées telles quelles. La table précédente
+est copiée dans parametres_cout_communes_precedent.csv avant d'être réécrite.
+Sans tau_max figé, tau_max = 10 % (taux_destruction_onrn.TAU_MAX).
+
 Prérequis : extract_maisons.py, prix_m2_departements.py, prix_m2_communes.py
 (contours en cache), taux_destruction_onrn.py, glm_taux_dommage.py (table des
 modalités) ; avec --intensite, intensite_swi.py et frequence_secheresse_swi.py,
@@ -107,13 +138,16 @@ Usage : python3 cout_secheresse_departements.py [--annees 2024 ...]
                                                 [--annee-dommage 2024]
                                                 [--intensite deficit_iid deficit_bym2]
                                                 [--severite deficit sswi] [--plafond-s]
+                                                [--parametres CHEMIN] [--freeze [PARAMETRE ...]]
 """
 
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -129,7 +163,7 @@ from extract_maisons import GRAND_EST, USAGE_MAISON
 from extraire_catnat import CATNAT_DEFAUT
 from glm_taux_dommage import COUT_M2, PERIODES
 from prix_m2_communes import PRIX_ALSACE_MOSELLE, referentiel, voisinages
-from taux_destruction_onrn import DEBUT, FIN, annees_reconnues, lire_feuille
+from taux_destruction_onrn import DEBUT, FIN, TAU_MAX, annees_reconnues, lire_feuille
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "output"
@@ -143,6 +177,12 @@ MODALITES = OUT / "glm_taux_dommage_reconstruction_modalites.csv"
 ONRN_CUMUL = ROOT / "ONRN_CoutCumu_SECH_9521.xlsx"
 ONRN_MOYEN = ROOT / "ONRN_CoutMoyen_SECH_9521.xlsx"
 SORTIE = OUT / "cout_secheresse_{}.csv"
+PARAMETRES = OUT / "parametres_cout_communes.csv"
+# Paramètres scalaires de la table et colonne de `d` qu'ils remplacent quand ils sont figés.
+SCALAIRES = {"p_d": "prix_m2", "tau_c": "tau_retenu", "tau_max": "tau_max", "t_m": "t_m"}
+# Paramètres par (année, variante) : une colonne <préfixe><an>_<variante> chacun.
+PREFIXES = {"g_sur_gbar": "g_sur_gbar_", "h_sur_hbar": "h_sur_hbar_"}
+FIGE_VRAI = {"1", "1.0", "true", "vrai", "oui", "yes", "x"}
 
 ANNEE = 2024
 TIRAGES_COUT = 500
@@ -361,16 +401,19 @@ def lire_tirages(gabarit: Path, variante: str, n: int, graine: int) -> tuple[pd.
 
 def modulations(d: pd.DataFrame, elig: pd.DataFrame, reco: pd.DataFrame, annees_cout: list[int],
                 frequences: list[str], severite: list[str], plafond: bool,
-                n_tirages: int) -> tuple[dict[str, dict[str, np.ndarray]], dict[str, np.ndarray]]:
+                n_tirages: int, figes: dict[str, np.ndarray]
+                ) -> tuple[dict[str, dict[str, np.ndarray]], dict[str, np.ndarray],
+                           dict[str, np.ndarray]]:
     """Coûts totaux par tirage a posteriori, pour chaque variante, et coûts moyens par commune.
 
-    Renvoie {variante: {libellé: coûts par tirage}} et {colonne: coût moyen par commune}.
+    `figes` : valeurs figées de la table des paramètres (valeurs_figees), NaN où recalculer.
+    Renvoie {variante: {libellé: coûts par tirage}}, {colonne: coût moyen par commune} et
+    {colonne g_sur_gbar_ / h_sur_hbar_ : moyenne a posteriori par commune} des années de coût.
     """
     # Imports locaux : ces modules importent eux-mêmes celui-ci (CODE, charger_swi).
     from frequence_secheresse_swi import SORTIE as GABARIT_G, exposition_france, multiplicateur
     from intensite_swi import charger_intensite
     from severite_secheresse_swi import SORTIE as GABARIT_H
-    from taux_destruction_onrn import TAU_MAX
 
     annees = sorted(set(range(DEBUT, FIN + 1)) | set(annees_cout))
     historiques = list(range(DEBUT, FIN + 1))
@@ -397,10 +440,26 @@ def modulations(d: pd.DataFrame, elig: pd.DataFrame, reco: pd.DataFrame, annees_
     e_cube = (elig.pivot(index=CODE, columns="annee", values="eligible")
               .reindex(index=codes, columns=annees).fillna(False).to_numpy(dtype=bool))
     cout = d["cout_si_reconnue"].to_numpy()
-    tau = d["tau_retenu"].to_numpy()
-    tau_ok = np.nan_to_num(tau) > 0
+    tau = np.nan_to_num(d["tau_retenu"].to_numpy(dtype=float))
+    tau_max = d["tau_max"].to_numpy(dtype=float)
+    # tau de C_c : tau_c plafonné, comme dans cout_si_reconnue.
+    tau_base = np.minimum(tau, tau_max)
+    tau_ok = tau_base > 0
     dep = d["dep"].to_numpy()
     cubes: dict[str, np.ndarray] = {}
+    parametres: dict[str, np.ndarray] = {}
+
+    def rapport(r: np.ndarray, col: str, an: int) -> np.ndarray:
+        """g / ḡ ou h / h̄ par tirage, ramené en moyenne à la valeur figée de `col` s'il y en a une."""
+        m = r.mean(axis=0)
+        fige = figes.get(col)
+        if fige is not None:
+            ok = ~np.isnan(fige) & (m > 0)
+            r[:, ok] *= fige[ok] / m[ok]
+            m = np.where(ok, fige, m)
+        if an in annees_cout:
+            parametres[col] = m
+        return r
 
     def facteur_brut(tir: pd.DataFrame, meta: dict, k: int) -> np.ndarray:
         """g (ou h) de l'année d'indice k, une ligne par tirage ; 1 sans intensité connue."""
@@ -412,15 +471,16 @@ def modulations(d: pd.DataFrame, elig: pd.DataFrame, reco: pd.DataFrame, annees_
         f[:, ok] = multiplicateur(tir, meta, s[ok], argile[ok], plafond, eligible=e_cube[ok, k])
         return f
 
-    def facteur(tir: pd.DataFrame, meta: dict, gbar: np.ndarray, sev: tuple | None,
-                k: int) -> np.ndarray:
-        """Coût de l'année k rapporté à C_c : tau_ct / tau_c (plafonné), × h / h̄ si sev."""
-        g = facteur_brut(tir, meta, k) / gbar
-        f = np.where(tau_ok, np.minimum(np.nan_to_num(tau) * g, TAU_MAX)
-                     / np.where(tau_ok, tau, 1.0), 1.0)
+    def facteur(tir: pd.DataFrame, meta: dict, variante: str, gbar: np.ndarray,
+                sev: tuple | None, an: int) -> np.ndarray:
+        """Coût de l'année an rapporté à C_c : tau_ct / tau_c (plafonnés), × h / h̄ si sev."""
+        k = annees.index(an)
+        g = rapport(facteur_brut(tir, meta, k) / gbar, f"{PREFIXES['g_sur_gbar']}{an}_{variante}", an)
+        f = np.where(tau_ok, np.minimum(tau * g, tau_max) / np.where(tau_ok, tau_base, 1.0), 1.0)
         if sev:
-            tir_h, meta_h, hbar = sev
-            f = f * facteur_brut(tir_h, meta_h, k) / hbar
+            tir_h, meta_h, hbar, v_h = sev
+            f = f * rapport(facteur_brut(tir_h, meta_h, k) / hbar,
+                            f"{PREFIXES['h_sur_hbar']}{an}_{v_h}", an)
         return f
 
     # h de chaque indice : une variante de fréquence prend le h de son propre indice.
@@ -430,7 +490,7 @@ def modulations(d: pd.DataFrame, elig: pd.DataFrame, reco: pd.DataFrame, annees_
         hbar = tir_h["hbar"].to_numpy()[:, None]
         retenu = "retenu" if meta_h.get("retenu") else "NON retenu (intervalle à 90 % contenant 0)"
         print(f"\nsévérité {v} : h {retenu}, P(βh > 0) = {meta_h['p_positif']:.2f}")
-        severites[meta_h["intensite"]] = (tir_h, meta_h, hbar)
+        severites[meta_h["intensite"]] = (tir_h, meta_h, hbar, v)
 
     totaux, par_commune = {}, {}
     for variante in frequences:
@@ -462,13 +522,13 @@ def modulations(d: pd.DataFrame, elig: pd.DataFrame, reco: pd.DataFrame, annees_
             res = {}
             for an in annees_cout:
                 e = d[f"eligible_{an}"].to_numpy()
-                f = facteur(tir, meta, gbar, sev if avec_h else None, annees.index(an))
+                f = facteur(tir, meta, variante, gbar, sev if avec_h else None, an)
                 res[f"{an} (éligibilité SWI)"] = (f * (cout * e)).sum(axis=1)
                 par_commune[f"cout_{an}_{nom.replace(' × ', '_x_')}"] = (f * (cout * e)).mean(axis=0)
             hist_r = np.zeros(len(tir))
             hist_e = np.zeros(len(tir))
             for j, an in enumerate(historiques):
-                f = facteur(tir, meta, gbar, sev if avec_h else None, annees.index(an))
+                f = facteur(tir, meta, variante, gbar, sev if avec_h else None, an)
                 hist_r += (f * (cout * reconnue[:, j])).sum(axis=1)
                 hist_e += (f * (cout * eligible[:, j])).sum(axis=1)
             res[f"{DEBUT}-{FIN} × arrêtés"] = hist_r
@@ -478,7 +538,7 @@ def modulations(d: pd.DataFrame, elig: pd.DataFrame, reco: pd.DataFrame, annees_
             for an in annees_cout}
     sans[f"{DEBUT}-{FIN} × arrêtés"] = np.array([(cout[:, None] * reconnue).sum()])
     sans[f"{DEBUT}-{FIN} × éligibilité SWI"] = np.array([(cout[:, None] * eligible).sum()])
-    return {"sans intensité": sans, **totaux}, par_commune
+    return {"sans intensité": sans, **totaux}, par_commune, parametres
 
 
 def rapporter_intensite(totaux: dict[str, dict[str, np.ndarray]]) -> pd.DataFrame:
@@ -497,6 +557,160 @@ def rapporter_intensite(totaux: dict[str, dict[str, np.ndarray]]) -> pd.DataFram
 
 
 # --------------------------------------------------------------------------- #
+# Table des paramètres par commune (--parametres, --freeze)                    #
+# --------------------------------------------------------------------------- #
+
+def groupe_parametre(col: str) -> str | None:
+    """Groupe --freeze d'une colonne de la table ; None pour une colonne informative."""
+    if col in SCALAIRES:
+        return col
+    return next((g for g, p in PREFIXES.items() if col.startswith(p)), None)
+
+
+def _nombres(s: pd.Series, virgule: bool) -> pd.Series:
+    """Nombres saisis dans un tableur : virgule décimale si `virgule`, « 10 % » lu 0,10."""
+    s = s.astype(str).str.strip().str.replace(" ", "").str.replace(" ", "")
+    if virgule:
+        s = s.str.replace(",", ".")
+    pct = s.str.endswith("%")
+
+    def nombre(x: str) -> float:
+        # float() relit exactement ce que to_csv écrit, pd.to_numeric non (dernier bit).
+        try:
+            return float(x)
+        except ValueError:
+            return np.nan
+
+    v = s.str.rstrip("%").map(nombre).astype(float)
+    return v.where(~pct, v / 100)
+
+
+def lire_parametres(chemin: Path) -> pd.DataFrame | None:
+    """Table des paramètres d'un run précédent, éventuellement retouchée ; None si absente."""
+    if not chemin.exists():
+        return None
+    brut = chemin.read_bytes()
+    try:
+        texte = brut.decode("utf-8-sig")
+    except UnicodeDecodeError:  # « CSV (séparateur : point-virgule) » d'Excel : Windows-1252
+        texte = brut.decode("cp1252")
+    entete = texte.split("\n", 1)[0]
+    virgule = entete.count(";") > entete.count(",")
+    t = pd.read_csv(io.StringIO(texte), sep=";" if virgule else ",", dtype=str)
+    if CODE not in t.columns:
+        raise SystemExit(f"{chemin} : colonne {CODE} absente")
+    t = t.dropna(subset=[CODE]).reset_index(drop=True)
+    # Un tableur retire les zéros de tête : 8105 pour 08105, 8 pour 08.
+    t[CODE] = t[CODE].str.strip().str.zfill(5)
+    if "dep" in t:
+        t["dep"] = t["dep"].str.strip().str.zfill(2)
+    doublons = t.loc[t[CODE].duplicated(), CODE]
+    if len(doublons):
+        raise SystemExit(f"{chemin} : communes en double ({', '.join(doublons[:5])})")
+    t["freeze"] = (t["freeze"].fillna("").str.strip().str.lower().isin(FIGE_VRAI)
+                   if "freeze" in t else False)
+    for col in t.columns:
+        if groupe_parametre(col):
+            t[col] = _nombres(t[col], virgule)
+            if (t[col] < 0).any():
+                raise SystemExit(f"{chemin} : valeurs négatives dans {col}")
+    return t
+
+
+def valeurs_figees(prec: pd.DataFrame | None, codes: np.ndarray,
+                   groupes: list[str] | None) -> dict[str, np.ndarray]:
+    """Valeurs à reprendre de la table, alignées sur `codes`, NaN là où recalculer.
+
+    Figé : toute la ligne si sa colonne freeze est vraie ; tout un groupe s'il est nommé
+    par --freeze, tous si --freeze est seul (`groupes` vide ; None sans --freeze).
+    Une case figée vide est recalculée.
+    """
+    if prec is None:
+        return {}
+    absentes = prec.loc[prec["freeze"] & ~prec[CODE].isin(codes), CODE].tolist()
+    if absentes:
+        print(f"table des paramètres : {len(absentes)} communes figées absentes de la chaîne, "
+              f"ignorées ({', '.join(absentes[:10])}{' ...' if len(absentes) > 10 else ''})")
+    p = prec.set_index(CODE).reindex(codes)
+    ligne = p["freeze"].eq(True).to_numpy()
+    figes = {}
+    for col in p.columns:
+        g = groupe_parametre(col)
+        if g is None:
+            continue
+        tout = groupes is not None and (not groupes or g in groupes)
+        v = np.where(tout | ligne, p[col].to_numpy(dtype=float), np.nan)
+        if not np.isnan(v).all():
+            figes[col] = v
+    reprises = {g: sum(int((~np.isnan(v)).sum()) for c, v in figes.items()
+                       if groupe_parametre(c) == g) for g in [*SCALAIRES, *PREFIXES]}
+    option = ("" if groupes is None
+              else f", --freeze {' '.join(groupes) or '(toute la table)'}")
+    detail = ", ".join(f"{g} {n:,}" for g, n in reprises.items() if n) or "aucune"
+    print(f"table des paramètres : {int(ligne.sum())} communes figées (colonne freeze){option} ; "
+          f"valeurs reprises : {detail}")
+    return figes
+
+
+def figer(valeurs: pd.Series, fige: np.ndarray | None) -> np.ndarray:
+    """`valeurs` où `fige` est NaN, la valeur figée ailleurs."""
+    v = valeurs.to_numpy(dtype=float)
+    return v if fige is None else np.where(np.isnan(fige), v, fige)
+
+
+def table_parametres(d: pd.DataFrame, modules: dict[str, np.ndarray],
+                     prec: pd.DataFrame | None) -> pd.DataFrame:
+    """Une ligne par commune : paramètres de C_ct tels qu'utilisés par ce run."""
+    t = pd.DataFrame({CODE: d[CODE], "libelle_commune": d["libelle_commune"], "dep": d["dep"],
+                      "freeze": 0, "n_maisons": d["n_maisons"],
+                      "surface_plancher_m2": d["surface"],
+                      **{p: d[col] for p, col in SCALAIRES.items()},
+                      **{c: modules[c] for c in sorted(modules)}})
+    if prec is not None:
+        p = prec.set_index(CODE)
+        t["freeze"] = t[CODE].map(p["freeze"]).eq(True).astype(int)
+        # Colonnes g et h d'autres années ou variantes : reportées telles quelles.
+        for c in p.columns:
+            if groupe_parametre(c) in PREFIXES and c not in t:
+                t[c] = t[CODE].map(p[c])
+    t["cout_si_reconnue"] = d["cout_si_reconnue"]
+    return t
+
+
+def signaler_ecarts(t: pd.DataFrame, prec: pd.DataFrame, figes: dict[str, np.ndarray],
+                    ancienne: Path) -> None:
+    """Cases recalculées qui diffèrent de la table précédente : retouche sans freeze, ou amont."""
+    p = prec.set_index(CODE).reindex(t[CODE])
+    presente = t[CODE].isin(prec[CODE]).to_numpy()
+    ecarts = {}
+    for c in t.columns:
+        if groupe_parametre(c) is None or c not in p:
+            continue
+        recalcule = presente & (np.isnan(figes[c]) if c in figes else True)
+        diff = ~np.isclose(t[c].to_numpy(dtype=float), p[c].to_numpy(dtype=float),
+                           rtol=1e-9, atol=0.0, equal_nan=True)
+        if (n := int((recalcule & diff).sum())):
+            ecarts[c] = n
+    if ecarts:
+        print("table des paramètres : valeurs recalculées différentes de la table précédente "
+              "(retouche sans freeze, ou amont modifié) : "
+              + ", ".join(f"{c} {n:,}" for c, n in ecarts.items()) + f" ; ancienne table : {ancienne}")
+
+
+def ecrire_parametres(t: pd.DataFrame, chemin: Path) -> None:
+    ancienne = chemin.with_name(f"{chemin.stem}_precedent{chemin.suffix}")
+    try:
+        if chemin.exists():
+            shutil.copyfile(chemin, ancienne)
+        # utf-8-sig : accents lisibles à l'ouverture dans Excel.
+        t.to_csv(chemin, index=False, encoding="utf-8-sig")
+    except PermissionError:
+        raise SystemExit(f"{chemin} : écriture impossible, fermer le fichier dans le tableur "
+                         "et relancer") from None
+    print(f"parametres -> {chemin}")
+
+
+# --------------------------------------------------------------------------- #
 # Synthèse                                                                     #
 # --------------------------------------------------------------------------- #
 
@@ -507,7 +721,7 @@ def par_departement(d: pd.DataFrame, onrn: pd.DataFrame, annees: list[int]) -> p
         return s.groupby(d["dep"]).sum()
 
     t = pd.DataFrame({"departement": pd.Series(DEPARTEMENTS), "communes": g.size(),
-                      "maisons": g["n_maisons"].sum(), "prix_m2": g["prix_m2"].first()})
+                      "maisons": g["n_maisons"].sum(), "prix_m2": g["prix_m2"].median()})
     for an in annees:
         t[f"communes_eligibles_{an}"] = g[f"eligible_{an}"].sum()
         t[f"communes_seuil3_{an}"] = g[f"seuil3_{an}"].sum()
@@ -630,9 +844,24 @@ def main() -> int:
                    help="intensité ramenée au maximum observé à l'estimation")
     p.add_argument("--tirages-cout", type=int, default=TIRAGES_COUT,
                    help=f"tirages a posteriori propagés au coût (défaut {TIRAGES_COUT})")
+    p.add_argument("--parametres", type=Path, default=PARAMETRES,
+                   help="table des paramètres par commune, lue (valeurs figées) puis réécrite "
+                        f"à chaque run (défaut {PARAMETRES.relative_to(ROOT)})")
+    p.add_argument("--freeze", nargs="*", default=None, metavar="PARAMETRE",
+                   help="reprendre les valeurs de la table pour toutes les communes : tous les "
+                        "paramètres si --freeze est seul, sinon ceux nommés parmi "
+                        f"{' '.join([*SCALAIRES, *PREFIXES])} (la colonne freeze fige des "
+                        "lignes entières sans cette option)")
     a = p.parse_args()
     if a.severite and not a.intensite:
         p.error("--severite demande --intensite")
+    inconnus = set(a.freeze or []) - {*SCALAIRES, *PREFIXES}
+    if inconnus:
+        p.error(f"--freeze : paramètres inconnus {', '.join(sorted(inconnus))} ; "
+                f"choisir parmi {', '.join([*SCALAIRES, *PREFIXES])}")
+    precedente = lire_parametres(a.parametres)
+    if a.freeze is not None and precedente is None:
+        p.error(f"--freeze : {a.parametres} introuvable, lancer d'abord un run sans --freeze")
     for f, script in [(MAISONS, "extract_maisons.py"), (PRIX, "prix_m2_departements.py"),
                       (TAUX, "taux_destruction_onrn.py"), (MODALITES, "glm_taux_dommage.py")]:
         if not f.exists():
@@ -670,12 +899,24 @@ def main() -> int:
     d = maisons_par_commune(MAISONS, effets)
     taux = pd.read_csv(TAUX, dtype={CODE: str}, usecols=[CODE, "libelle_commune", "tau_retenu"])
     d = d.merge(taux, on=CODE, how="left")
+    d["libelle_commune"] = d["libelle_commune"].fillna(
+        d[CODE].map(communes.set_index(CODE)["nom_commune"]))
     prix = prix_departements(PRIX)
     d["prix_m2"] = d["dep"].map(prix)
     d["effet_dep"] = d["dep"].map(effets["dep"]).fillna(1.0)
-    d["cout_par_sinistre"] = (niveau * d["effet_dep"] * d["prix_m2"]
-                              * d["surface_ponderee"] / d["n_maisons"])
-    d["cout_si_reconnue"] = (d["tau_retenu"] * d["n_maisons"] * d["cout_par_sinistre"]).fillna(0)
+    # t_m moyen pondéré par la surface : Σ_m t_m × p_d × S_m = t_m × p_d × surface.
+    surface = d["surface"].where(d["surface"] > 0)
+    d["t_m"] = niveau * d["effet_dep"] * d["surface_ponderee"] / surface
+    d["tau_max"] = TAU_MAX
+    figes = valeurs_figees(precedente, d[CODE].to_numpy(), a.freeze)
+    for param, col in SCALAIRES.items():
+        d[col] = figer(d[col], figes.get(param))
+    if not a.intensite and any(groupe_parametre(c) in PREFIXES for c in figes):
+        print("  sans --intensite, les g_sur_gbar et h_sur_hbar figés ne servent pas")
+    d["cout_par_sinistre"] = (d["t_m"] * d["prix_m2"] * surface / d["n_maisons"]
+                              ).where(d["surface"] > 0, 0.0)
+    d["cout_si_reconnue"] = (np.minimum(d["tau_retenu"], d["tau_max"]) * d["n_maisons"]
+                             * d["cout_par_sinistre"]).fillna(0)
     print(f"  {d['n_maisons'].sum():,.0f} maisons dans {len(d):,} communes ; "
           f"tau manquant : {d['tau_retenu'].isna().sum()} communes")
 
@@ -696,9 +937,10 @@ def main() -> int:
     rapporter(t, confronter_cout_moyen(d, onrn), a.annees)
 
     sorties = {"communes": None, "departements": None}
+    modules: dict[str, np.ndarray] = {}
     if a.intensite:
-        totaux, par_commune = modulations(d, elig, reco, a.annees, a.intensite, a.severite,
-                                          a.plafond_s, a.tirages_cout)
+        totaux, par_commune, modules = modulations(d, elig, reco, a.annees, a.intensite,
+                                                   a.severite, a.plafond_s, a.tirages_cout, figes)
         sorties["intensite"] = rapporter_intensite(totaux)
         par_commune = pd.DataFrame(par_commune, index=d.index)
         d = pd.concat([d, par_commune], axis=1)
@@ -708,6 +950,10 @@ def main() -> int:
         print(t[["departement", *par_commune.columns]].to_string(
             formatters={c: _m for c in par_commune.columns}))
 
+    table = table_parametres(d, modules, precedente)
+    if precedente is not None:
+        signaler_ecarts(table, precedente, figes,
+                        a.parametres.with_name(f"{a.parametres.stem}_precedent{a.parametres.suffix}"))
     d = d.merge(onrn[[CODE, "classe_cout_cumule", "classe_cout_moyen"]], on=CODE, how="left")
     OUT.mkdir(exist_ok=True)
     sorties.update({"communes": d, "departements": t.rename_axis("dep").reset_index()})
@@ -715,6 +961,8 @@ def main() -> int:
     for quoi, x in sorties.items():
         x.to_csv(str(SORTIE).format(quoi), index=False)
         print(f"{quoi} -> {str(SORTIE).format(quoi)}")
+    a.parametres.parent.mkdir(parents=True, exist_ok=True)
+    ecrire_parametres(table, a.parametres)
     return 0
 
 

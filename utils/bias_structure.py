@@ -11,12 +11,12 @@ a single scalar and behave completely differently:
 
   model climatology offset   Where the free-running rollout SETTLES once the initial condition has
                              decayed -- its second-year seasonal cycle -- measured against the
-                             1960-2019 observed seasonal climatology the model was trained on.
+                             1960-2021 observed seasonal climatology the model was trained on.
                              This is a property of the weights. It is estimable from any long
                              historical period and it transfers.
 
   window climate anomaly     How far the observations over the scored window sit from that same
-                             1960-2019 climatology. This is a property of the weather. A
+                             1960-2021 climatology. This is a property of the weather. A
                              free-running rollout cannot know it, and no calibration window that
                              ends before the forecast starts can supply it.
 
@@ -43,12 +43,16 @@ import pandas as pd
 from omegaconf import DictConfig
 
 from utils.bias_correction import WINDOWS, rollout
-from utils.preprocessing import coerce_comma_decimal_columns
+from utils.preprocessing import coerce_comma_decimal_columns, read_tabular_files
 
 logger = logging.getLogger(__file__)
 
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-TRAIN_END_YEAR = 2019  # the chronological split puts train at 1960-01..2019-09
+TRAIN_END_YEAR = 2021  # `dataset.split_years.train` ends in December 2021
+CLIMATOLOGY_LABEL = f"clim 60-{TRAIN_END_YEAR % 100:02d}"
+# A climatology over a handful of years is a few draws of the weather, not a climate. Below this
+# many training years in `dataset.filepath` the script refuses rather than print one.
+MIN_CLIMATOLOGY_YEARS = 20
 
 
 def observed_climatology(cfg: DictConfig) -> tuple[pd.Series, pd.Series]:
@@ -59,13 +63,25 @@ def observed_climatology(cfg: DictConfig) -> tuple[pd.Series, pd.Series]:
     weights actually saw.
     """
     dataset_cfg = cfg["dataset"]
-    frame = pd.read_parquet(dataset_cfg["filepath"])
+    filepath = dataset_cfg["filepath"]
+    frame = read_tabular_files(
+        filepath if isinstance(filepath, str) else list(filepath),
+        x_dim_col=dataset_cfg["x_dim_column"] or "x",
+        y_dim_col=dataset_cfg["y_dim_column"] or "y",
+    )
     frame["mask"] = 1.0 * (frame.loc[:, "scenario"] != 0)
     frame = coerce_comma_decimal_columns(frame, [dataset_cfg["target_column"]])
     frame = frame[frame["mask"] > 0]
     frame["Y"] = frame["year"].astype(int)
     frame["M"] = frame["month"].astype(int)
     target = dataset_cfg["target_column"]
+    training_years = frame.loc[frame["Y"] <= TRAIN_END_YEAR, "Y"].nunique()
+    if training_years < MIN_CLIMATOLOGY_YEARS:
+        raise ValueError(
+            f"'dataset.filepath' holds only {training_years} years up to {TRAIN_END_YEAR}, too "
+            "few for the training climatology. Pass the training parquet too, e.g. "
+            "dataset.filepath=[<data_train>,<data_val>,<data_test>]."
+        )
     climatology = frame[frame["Y"] <= TRAIN_END_YEAR].groupby("M")[target].mean()
     by_month = frame.groupby(["Y", "M"])[target].mean()
     return climatology, by_month
@@ -119,7 +135,8 @@ def main(cfg: DictConfig) -> None:
         climate_anom = np.array([observed[months[k]] - climatology[m] for k, m in year2])
 
         print(f"\n  YEAR 2 OF THE {label} ROLLOUT  (the initial condition has decayed by here)")
-        print(f"  {'month':6s} {'settled pred':>13s} {'clim 60-19':>11s} {'MODEL offset':>13s} "
+        print(f"  {'month':6s} {'settled pred':>13s} {CLIMATOLOGY_LABEL:>11s} "
+              f"{'MODEL offset':>13s} "
               f"{'observed':>9s} {'CLIMATE anom':>13s} {'bias':>8s}")
         print("  " + "-" * 82)
         for (k, m), off, anom in zip(year2, model_offset, climate_anom, strict=True):

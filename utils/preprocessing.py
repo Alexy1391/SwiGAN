@@ -1,9 +1,60 @@
 """Module containing preprocessing methods."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+
+def read_tabular(filepath: str) -> pd.DataFrame:
+    """Read one input file in any of the supported tabular formats."""
+    suffix = Path(filepath).suffix
+    if suffix == ".csv":
+        return pd.read_csv(filepath)
+    if suffix == ".tsv":
+        return pd.read_csv(filepath, sep="\t")
+    if suffix == ".parquet":
+        return pd.read_parquet(filepath)
+    raise NotImplementedError(
+        "Unsupported file format for the input dataset. Please provide one of"
+        " the following formats: .csv, .tsv, .parquet."
+    )
+
+
+def read_tabular_files(
+    filepaths: str | Sequence[str], x_dim_col: str = "x", y_dim_col: str = "y"
+) -> pd.DataFrame:
+    """Read one file, or several contiguous ones as a single chronological frame.
+
+    A single path is read as-is, exactly as before. Several paths are concatenated, sorted by
+    date and cell, and where two files hold the same (year, month, cell) the first one listed
+    wins -- the convention of ``utils.dispersion_select.load_continuous_frame``. This is what
+    lets the train/val/test parquets be re-cut along other year boundaries.
+    """
+    if isinstance(filepaths, str):
+        return read_tabular(filepaths)
+    paths = list(filepaths)
+    if not paths:
+        raise ValueError("No input file given.")
+    if len(paths) == 1:
+        return read_tabular(paths[0])
+    frame = pd.concat([read_tabular(path) for path in paths], ignore_index=True)
+    frame = frame.drop_duplicates(subset=["year", "month", x_dim_col, y_dim_col], keep="first")
+    return frame.sort_values(by=["year", "month", y_dim_col, x_dim_col]).reset_index(drop=True)
+
+
+def filter_years(
+    input_df: pd.DataFrame, first_year: int | None, last_year: int | None
+) -> pd.DataFrame:
+    """Keep the rows whose calendar year lies in ``[first_year, last_year]``, None = open."""
+    years = input_df["year"].astype(float)
+    keep = pd.Series(True, index=input_df.index)
+    if first_year is not None:
+        keep &= years >= float(first_year)
+    if last_year is not None:
+        keep &= years <= float(last_year)
+    return input_df.loc[keep].reset_index(drop=True)
 
 
 def coerce_comma_decimal_columns(input_df: pd.DataFrame, columns: list[str]) -> pd.DataFrame:

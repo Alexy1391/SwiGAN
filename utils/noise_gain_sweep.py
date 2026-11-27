@@ -87,7 +87,7 @@ import torch
 from omegaconf import DictConfig
 
 from utils.bias_correction import WINDOWS, rmse_terms
-from utils.bias_structure import observed_climatology, window_months
+from utils.bias_structure import TRAIN_END_YEAR, observed_climatology, window_months
 from utils.climatology_anchor import SETTLED_FROM, anchor_shift, settled_offset
 from utils.dropout_probe import dropout_active
 from utils.ensemble_scores import score
@@ -223,12 +223,12 @@ def anomaly_targets(by_month: pd.Series, climatology: pd.Series, target_std: flo
                     block: int = ANOMALY_BLOCK) -> dict[str, float]:
     """The climatological route's target, estimated three ways, in sd of ``target_std``.
 
-    The quantity is the sd of the block-mean observed departure from the 1960-2019 climatology --
+    The quantity is the sd of the block-mean observed departure from the training climatology --
     what a long-lead ensemble has to be wide enough to cover, given that the anchor has already
-    removed everything else. ``windows`` is the n = 3 estimate from the scored windows themselves,
-    ``january`` uses every January-start block in the 65-year record (matching how the windows are
-    built, so lead time and season line up), and ``all_starts`` uses every start month. No model
-    enters any of them.
+    removed everything else. ``windows`` is the n = len(WINDOWS) estimate from the windows
+    themselves, ``january`` uses every January-start block in the 65-year record (matching how
+    the windows are built, so lead time and season line up), and ``all_starts`` uses every start
+    month. No model enters any of them.
     """
     ordered = by_month.sort_index()
     anomaly = np.array([value - climatology[month] for (_year, month), value in ordered.items()])
@@ -367,9 +367,9 @@ def report_targets(targets: dict[str, float], rows: list[dict], target_std: floa
     reference = next(r for r in rows if r["gain"] == REFERENCE_GAIN)
     print("\n  THE TARGET, computed before the sweep is read")
     print(f"\n  route A  climatological: sd of the {ANOMALY_BLOCK}-month observed anomaly vs the "
-          f"1960-2019 climatology")
-    print(f"    {'over the 3 scored windows':38s} {targets['windows']:6.3f} sd   n=3, the figure "
-          f"this sweep was commissioned against")
+          f"1960-{TRAIN_END_YEAR} climatology")
+    print(f"    {f'over the {len(WINDOWS)} scored windows':38s} {targets['windows']:6.3f} sd   "
+          f"n={len(WINDOWS)}, the figure this sweep was commissioned against")
     print(f"    {'over all January-start years':38s} {targets['january']:6.3f} sd   "
           f"n={targets['n_january']}, and the one to aim at")
     print(f"    {'over all start months':38s} {targets['all_starts']:6.3f} sd   overlapping "

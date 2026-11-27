@@ -1,4 +1,4 @@
-"""Global bias correction estimated on validation, scored on the test rollout.
+"""Global bias correction estimated on the validation window, scored on the test rollout.
 
 WHY THIS EXISTS. ``utils/ensemble_scores.py`` showed the rank histograms are not U-shaped, they
 are right-skewed: at the round-8 seed-60 baseline the observation lies ABOVE all 20 members 64.2%
@@ -9,19 +9,24 @@ read as progress while partly inflating variance to paper over an offset.
 
 Subtracting a single scalar from the seed-60 rollout improved CRPS 23.1%, but that scalar was
 estimated on the very rollout it was scored against. It is an upper bound, not a result. This
-script estimates the offset where it can honestly be estimated -- on the validation split -- and
-then scores the transfer to the test window. The gap between the two is the whole point: it is
-what separates "the model has a fixable bias" from "a free parameter fitted to the test set".
+script estimates the offset on the validation window and then scores the transfer to the test
+window. The gap between the two is the whole point: it is what separates "the model has a
+fixable bias" from "a free parameter fitted to the test set".
 
-WINDOWS. Reconstructed from the split the training code actually builds: ``build_train_val_test_
-datasets`` cuts the 780 months of the parquet chronologically at ``train_ratio`` 0.92 and
-``val_ratio`` 0.04, giving train 1960-01..2019-09, val 2019-10..2022-04, test 2022-05..2024-12.
+WINDOWS. The ``dataset.split_years`` of ``config/train_swigan.yaml``:
 
-  val    2020-01 .. 2021-12   24 steps, entirely inside the validation split
-  oper   2021-01 .. 2022-12   24 steps, the last 24 months before the forecast starts
-  test   2023-01 .. 2024-12   24 steps, the window every round has been scored on
+  train         1960 .. 2021-12         learning
+  val           2022-01 .. 2023-12      checkpoint selection -> checkpoints/best.ckpt, and the
+                                        offset is estimated here
+  test          2024-01 .. 2025-12      scored
 
-All three start in January and all three run 24 months. That is deliberate. It means lead time k
+``val`` is also the 24 months of observations in hand when a 2024-01 forecast is issued, i.e. the
+protocol a deployed system would run. Expect the offset read there to be somewhat optimistic for
+``best.ckpt``: that checkpoint is the lowest ``val/rollout_rmse`` over the same 24 months, and the
+selection favours an epoch whose mean error there happened to be small. The val -> test gap below
+includes that effect; for ``last.ckpt``, which the validation did not select, it does not.
+
+Both windows start in January and run 24 months. That is deliberate. It means lead time k
 lands on the same calendar month in every window, and 24 months is two whole annual cycles, so the
 seasonal cycle cancels out of any mean taken over a window. Neither property is needed for a
 single scalar, but both are what make the PER-LEAD-TIME offset that comes next well posed: on
@@ -29,17 +34,9 @@ mismatched start months, lead time and season are confounded and a per-lead-time
 fitting season under another name. The per-lead-time and per-pixel residuals are saved here so
 that step is a read, not another rollout.
 
-TWO CALIBRATION PROTOCOLS, because they answer different questions. ``val`` is the split the
-model was validated on, which is what "estimate the offset on validation" means literally. ``oper``
-is the 24 months of observations that would actually be in hand at the moment the 2023-01 forecast
-is issued. It straddles the val/test cut at 2022-05, but it contains no information whatever from
-the scored window, so it does not leak -- and if the bias drifts with distance from the training
-data, it is the protocol a deployed system would use and the only one that can keep up.
-
-The scored checkpoint is ``last.ckpt``, which ``save_last=True`` writes by epoch count. The
-``monitor="val/generator_rmse_epoch"`` selection only governs the top-k files, which are not what
-is scored -- so the validation split did not choose these weights, and an offset estimated on it
-is not fitted to them.
+DATA. Every window is seeded with the eight observed months before it, so ``dataset.filepath``
+must cover 2021-05 .. 2025-12. It can be a list of contiguous files, e.g. the train, val and test
+parquets the model trained on.
 
 ESTIMATORS. Two constant offsets, both ADDED to every member:
 
@@ -75,12 +72,13 @@ from utils.stochasticity_probe import prepare, run_arm
 
 logger = logging.getLogger(__file__)
 
-# key -> (label, starting_year, starting_month, num_steps)
+# key -> (label, starting_year, starting_month, num_steps). Must match `dataset.split_years`.
 WINDOWS = {
-    "val": ("2020-01..2021-12 val", 2020, 1, 24),
-    "oper": ("2021-01..2022-12 oper", 2021, 1, 24),
-    "test": ("2023-01..2024-12 test", 2023, 1, 24),
+    "val": ("2022-01..2023-12 val", 2022, 1, 24),
+    "test": ("2024-01..2025-12 test", 2024, 1, 24),
 }
+# The one window the offset is estimated on.
+CALIBRATION = "val"
 
 
 def rollout(cfg: DictConfig, year: int, month: int, steps: int, seed: int = 0) -> dict:
@@ -190,19 +188,20 @@ HEAD = ("{:<28s} {:>8s} {:>9s} {:>8s} {:>11s} {:>8s} {:>8s} {:>9s} {:>9s} {:>8s}
 
 @hydra.main(config_path="../config", config_name="inference_swigan", version_base="1.3")
 def main(cfg: DictConfig) -> None:
-    """Estimate the offset on each calibration window, apply it to the test rollout, score."""
+    """Estimate the offset on the validation window, apply it to the test rollout, score."""
     runs = {key: rollout(cfg, year, month, steps)
             for key, (_, year, month, steps) in WINDOWS.items()}
 
-    saved = {"arms": np.array(["uncorrected", "val b_mean", "val b_crps", "oper b_mean",
-                               "oper b_crps", "oracle"])}
+    saved = {"arms": np.array(["uncorrected", "val b_mean", "val b_crps", "oracle"])}
     for key in ("off", "on"):
         arm = "dropout ON " if key == "on" else "dropout off"
         target_std = runs["test"]["target_std"]
         test_members, test_truth = runs["test"][key], runs["test"]["truth"]
 
         b = {w: offsets(runs[w][key], runs[w]["truth"]) for w in WINDOWS}
-        notes = check_estimators(runs["val"][key], runs["val"]["truth"], b["val"])
+        notes = check_estimators(
+            runs[CALIBRATION][key], runs[CALIBRATION]["truth"], b[CALIBRATION]
+        )
 
         def on_test(shift: float, mem: np.ndarray = test_members,
                     tru: np.ndarray = test_truth, std: float = target_std) -> dict:
@@ -210,16 +209,15 @@ def main(cfg: DictConfig) -> None:
 
         rows = [
             ("uncorrected", on_test(0.0)),
-            ("+ b_mean   val 2020-21", on_test(b["val"]["b_mean"])),
-            ("+ b_crps   val 2020-21", on_test(b["val"]["b_crps"])),
-            ("+ b_mean   oper 2021-22", on_test(b["oper"]["b_mean"])),
-            ("+ b_crps   oper 2021-22", on_test(b["oper"]["b_crps"])),
+            ("+ b_mean   val 2022-23", on_test(b[CALIBRATION]["b_mean"])),
+            ("+ b_crps   val 2022-23", on_test(b[CALIBRATION]["b_crps"])),
             ("+ b_oracle test, ceiling", on_test(b["test"]["b_mean"])),
         ]
 
         print("\n" + "=" * 122)
         print(f"GLOBAL BIAS CORRECTION  ·  {arm}".center(122))
-        print("offset estimated on a calibration window, scored on 2023-01..2024-12".center(122))
+        print(f"offset estimated on {WINDOWS[CALIBRATION][0]}, scored on "
+              f"{WINDOWS['test'][0]}".center(122))
         print("=" * 122)
         for note in notes:
             print(f"  check  {note}")
@@ -236,9 +234,8 @@ def main(cfg: DictConfig) -> None:
                   f"{b[w]['b_crps'] / target_std:+11.3f} {by_lead[:6].mean():+10.3f} "
                   f"{by_lead[18:].mean():+11.3f}")
         print("  " + "-" * 84)
-        gap_val = (b["test"]["b_mean"] - b["val"]["b_mean"]) / target_std
-        gap_oper = (b["test"]["b_mean"] - b["oper"]["b_mean"]) / target_std
-        print(f"  transfer gap  val -> test {gap_val:+.3f} sd    oper -> test {gap_oper:+.3f} sd")
+        gap = (b["test"]["b_mean"] - b[CALIBRATION]["b_mean"]) / target_std
+        print(f"  transfer gap  {CALIBRATION} -> test {gap:+.3f} sd")
 
         print(f"\n  SCORED ON THE TEST WINDOW  {WINDOWS['test'][0]}")
         print("  " + HEAD)

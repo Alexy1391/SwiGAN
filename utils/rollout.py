@@ -12,9 +12,9 @@ selected on the teacher-forced curve is not the checkpoint that rolls out best. 
 nothing inside training measured the free-running error. This module puts that measurement on
 the training curve, where it can drive checkpoint selection.
 
-The horizon is the length of the split. With the chronological layout of
-``config/train_swigan.yaml`` -- train 1960-2021, val 2022-2023, test 2024-2025, each seeded with
-the last ``input_steps`` months of the split before it -- both val and test are exactly 24
+The horizon is the length of the split. With the ``dataset.split_years`` of
+``config/train_swigan.yaml`` -- train 1960-2021, val 2022-2023, test 2024-2025, each seeded
+with the last ``input_steps`` months of the split before it -- val and test are exactly 24
 samples, so ``val/rollout_rmse`` is a 24-step rollout RMSE over Jan 2022 - Dec 2023.
 
 UNITS. The rollout feeds the generator's own output back into the SWI history channels, so

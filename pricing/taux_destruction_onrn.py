@@ -24,17 +24,40 @@ TAUX OBSERVÉ (communes à classe renseignée)
     tau_obs         freq_obs × 27 / R : la fréquence ONRN est une moyenne sur
                     les 27 années, reconnues ou non ; R est le nombre d'années
                     1995-2021 couvertes par un arrêté sécheresse (catnat.csv)
-    tau_maison_obs  tau_obs / part des logements situés en maison : le
-                    dénominateur ONRN compte tous les risques assurés,
-                    appartements compris, alors que la subsidence touche les
-                    maisons. On suppose que tous les sinistres portent sur des
-                    maisons et qu'un logement vaut un risque (BDNB, Fichiers
-                    fonciers). Hypothèse intenable là où les maisons sont
-                    minoritaires (sinistres sur les immeubles collectifs) : la
-                    correction y multiplie la borne haute 1 ‰ par plus de 3
-                    (Mulhouse : 25 %, et la moitié du poids du Haut-Rhin). Sous
-                    --part-maisons-min (30 % des logements), la commune est
-                    écartée de l'ajustement et reçoit la prédiction.
+    tau_maison_obs  tau_obs × K_c : le dénominateur ONRN compte des risques
+                    assurés (des contrats : maisons, appartements, risques
+                    professionnels et agricoles), alors que la subsidence
+                    touche les maisons et que tau multiplie un nombre de
+                    maisons. K_c fait passer de l'un à l'autre (section
+                    suivante). Sous --part-maisons-min (30 % des logements en
+                    maison), K_c dépasse 4 et dépend surtout des hypothèses sur
+                    les sinistres hors maisons : la commune est écartée de
+                    l'ajustement et reçoit la prédiction.
+
+DU RISQUE ASSURÉ À LA MAISON
+----------------------------
+Pour la CCR, un risque est un ensemble de biens couverts par un même contrat à
+une même adresse. Bilan CatNat CCR 2025, risques hors véhicules : 46,9 M de
+particuliers, 7,7 M de professionnels, 0,7 M d'agricoles. Avec M et A les
+maisons et appartements de la commune (INSEE, recensement 2022, tous
+logements) :
+    R_c = k_M × M + k_A × A + P_c        risques assurés de la commune
+    r_c = k_M × M / R_c                  part de ces risques portant sur une maison
+k_M = 1,07 contrat par maison (occupant, et propriétaire non occupant d'une
+maison louée ou vacante), k_A = 1,27 par appartement : contrats habitation de
+France Assureurs (46,3 M, proches des 46,9 M de la CCR) répartis selon le parc
+INSEE. P_c = k_P × (M + A), k_P = 0,22 risque professionnel ou agricole par
+logement (8,4 M de la CCR rapportés aux logements) ; avec --etablissements,
+P_c répartit les 7,7 M au prorata des établissements de la commune et les
+0,7 M au prorata de ses exploitations agricoles.
+Un risque qui n'est pas une maison a une fréquence α fois celle d'une maison
+(α = 0,05 : environ 93 % des sinistres sécheresse sur des maisons). La
+fréquence par risque-maison vaut F_ONRN / (r_c + α (1 − r_c)) et le taux par
+maison
+    K_c = k_M / (r_c + α (1 − r_c))
+k_M au numérateur : une maison sinistrée ne compte qu'un sinistre même quand
+deux contrats la couvrent (le bâtiment relève du propriétaire). K_c vaut 1,28
+sans appartement, 1,62 à 80 % de maisons, 2,35 à 55 %, 4,06 à 30 %.
 
 LA TAILLE DE LA COMMUNE N'EST PAS UNE VARIABLE EXPLICATIVE
 ----------------------------------------------------------
@@ -81,8 +104,10 @@ RÉSERVES
   entre communes reconnues (déviance expliquée hors échantillon ≈ 0) : l'aléa
   joue surtout sur la reconnaissance elle-même. Les prédictions restent
   proches de la moyenne de leur département, modulée par l'aléa.
-- Le seuil --part-maisons-min est arbitraire ; entre 30 et 60 % les
-  coefficients bougent peu.
+- Le seuil --part-maisons-min est arbitraire. Il écarte 14 communes (Metz,
+  Nancy, Mulhouse, Troyes, Thionville...), 15 % des maisons-années reconnues.
+  De 20 à 40 %, le nombre de sinistres 1995-2021 du modèle varie de -3 % à
+  +0,3 % ; à 60 %, +9 %. Les coefficients d'aléa bougent peu.
 - tau_maison_obs des petites communes reconnues garde la sélection décrite
   plus haut ; le plafond --tau-max en coupe les excès (environ 400 communes,
   surtout petites et en classe ≥ 5 ‰).
@@ -95,11 +120,20 @@ RÉSERVES
   sinistres nuls ou données absentes, la fiche ne permet pas de trancher.
 - Les arrêtés des années 1990 couvrent parfois plusieurs années (1989-1998) :
   chaque année couverte compte dans R.
+- K_c repose sur des coefficients nationaux. k_P uniforme surestime les
+  risques professionnels des villages et les sous-estime dans les villes et
+  zones d'activité : K_c va de 1,16 à 1,35 sans appartement pour k_P de 0,10
+  à 0,30. La répartition des contrats habitation entre maisons et
+  appartements est reconstituée (21 à 23,5 M de risques en maison). α n'est
+  pas publié : de 0,02 à 0,07, K_c varie de 3 % à 80 % de maisons, de 16 % à
+  30 %. Parc INSEE 2022 et bilan CCR 2025 pour une moyenne ONRN 1995-2021.
 
-Prérequis : extract_maisons.py (output/maisons_grand_est.csv), exports BDNB
-bruts (bdnb_grand_est/dep_*/csv), ../catnat.csv, ../communes-france-2026.parquet.
+Prérequis : extract_maisons.py (output/maisons_grand_est.csv), INSEE
+base-cc-logement-2022 (base-cc-logement-2022_csv/), ../catnat.csv,
+../communes-france-2026.parquet.
 Usage : python3 taux_destruction_onrn.py [--borne-ouverte 15] [--part-maisons-min 0.3]
                                          [--tau-max 0.10] [--formule "C(dep) + part_mf"]
+                                         [--alpha 0.05] [--etablissements FICHIER]
 """
 
 from __future__ import annotations
@@ -122,13 +156,14 @@ from scipy.stats import spearmanr
 from sklearn.model_selection import KFold
 
 from cout_argile_attendu import TAUX_DEFAUT
-from extract_maisons import BDNB, COLS_BATIMENT_GROUPE, GRAND_EST, USAGE_MAISON, _read_csv
+from extract_maisons import GRAND_EST, USAGE_MAISON
 from extraire_catnat import CATNAT_DEFAUT, CLE_EPISODE, SOUS_ENSEMBLES, charger, corriger_dates
 from glm_taux_dommage import tableau
 
 ROOT = Path(__file__).resolve().parent
 ONRN = ROOT / "ONRN_Frequence_SECH_9521.xlsx"
 MAISONS = ROOT / "output" / "maisons_grand_est.csv"
+INSEE_LOGEMENT = ROOT / "base-cc-logement-2022_csv" / "base-cc-logement-2022.CSV"
 COMMUNES = ROOT.parent / "communes-france-2026.parquet"
 SORTIE = ROOT / "output" / "taux_destruction_communes.csv"
 
@@ -144,6 +179,17 @@ SANS_CLASSE = "Pas de sinistre ou de risque répertoriés à CCR"
 BORNE_OUVERTE = 15.0
 # Part minimale des logements situés en maison pour corriger le dénominateur.
 PART_MAISONS_MIN = 0.3
+# Du risque assuré à la maison : contrats par maison et par appartement, risques
+# professionnels et agricoles par logement (CCR 2025, France Assureurs, INSEE),
+# fréquence d'un risque non-maison rapportée à celle d'une maison.
+CONTRATS_MAISON = 1.07
+CONTRATS_APPARTEMENT = 1.27
+RISQUES_PRO_LOGEMENT = 0.22
+ALPHA = 0.05
+# Bilan CatNat CCR 2025 : risques professionnels (hors agricoles) et agricoles.
+RISQUES_PRO_CCR = 7.7e6
+RISQUES_AGRI_CCR = 0.7e6
+RISQUES_CCR = 46.9e6 + RISQUES_PRO_CCR + RISQUES_AGRI_CCR
 # Plafond du taux retenu, par maison et année reconnue.
 TAU_MAX = 0.10
 # Représentativité ONRN, centre de classe : facteur du poids de chaque commune.
@@ -241,36 +287,38 @@ def exposition(maisons: Path) -> pd.DataFrame:
     """).df()
 
 
-def logements(deps: list[str]) -> pd.DataFrame:
-    """Par commune : logements, et logements des bâtiments à usage de maison.
+def logements(insee: Path) -> pd.DataFrame:
+    """Par commune de France : maisons et appartements, tous logements (INSEE, RP 2022)."""
+    return pd.read_csv(insee, sep=";", dtype={"CODGEO": str},
+                       usecols=["CODGEO", "P22_MAISON", "P22_APPART"]).rename(columns={
+        "CODGEO": "code_commune_insee", "P22_MAISON": "maisons_insee",
+        "P22_APPART": "appartements_insee"})
 
-    Lus dans les exports BDNB bruts (nb_log des Fichiers fonciers, usage
-    principal BDNB) ; un département dont l'export manque est sauté.
+
+def risques_pro(fichier: Path) -> pd.DataFrame:
+    """Par commune : risques professionnels et agricoles, totaux CCR répartis.
+
+    Fichier France entière, colonnes code_commune_insee, etablissements,
+    exploitations : les 7,7 M de risques professionnels au prorata des
+    établissements, les 0,7 M de risques agricoles au prorata des exploitations.
     """
-    tables = ["batiment_groupe_ffo_bat", "batiment_groupe",
-              "batiment_groupe_synthese_propriete_usage"]
-    lectures = []
-    for dep in deps:
-        csv = BDNB / f"dep_{dep}" / "csv"
-        if not all((csv / f"{t}.csv").exists() for t in tables):
-            print(f"export BDNB du {dep} incomplet : pas de part de logements en maison")
-            continue
-        lectures.append(f"""
-            SELECT g.code_commune_insee, u.usage_principal_bdnb_open AS usage, f.nb_log
-            FROM {_read_csv(csv / 'batiment_groupe_ffo_bat.csv')} f
-            JOIN {_read_csv(csv / 'batiment_groupe.csv', COLS_BATIMENT_GROUPE)} g
-                USING (batiment_groupe_id)
-            LEFT JOIN {_read_csv(csv / 'batiment_groupe_synthese_propriete_usage.csv')} u
-                USING (batiment_groupe_id)""")
-    if not lectures:
-        return pd.DataFrame(columns=["code_commune_insee", "logements", "logements_maisons"])
-    return duckdb.sql(f"""
-        SELECT code_commune_insee,
-               sum(nb_log)                                            AS logements,
-               sum(CASE WHEN usage = '{USAGE_MAISON}' THEN nb_log END) AS logements_maisons
-        FROM ({' UNION ALL '.join(lectures)})
-        GROUP BY 1
-    """).df()
+    e = pd.read_csv(fichier, sep=None, engine="python", dtype={"code_commune_insee": str})
+    if len(e) < 30_000:
+        print(f"{fichier} : {len(e):,} communes, les parts supposent la France entière")
+    e["risques_pro"] = (RISQUES_PRO_CCR * e["etablissements"] / e["etablissements"].sum()
+                        + RISQUES_AGRI_CCR * e["exploitations"] / e["exploitations"].sum())
+    return e[["code_commune_insee", "risques_pro"]]
+
+
+def facteur_maison(maisons, appartements, pro, k_maison: float = CONTRATS_MAISON,
+                   k_appart: float = CONTRATS_APPARTEMENT, alpha: float = ALPHA):
+    """Part r des risques portant sur une maison, et K = k_M / (r + α (1 − r)).
+
+    K convertit une fréquence par risque assuré (ONRN) en taux par maison.
+    """
+    risques_maisons = k_maison * maisons
+    r = risques_maisons / (risques_maisons + k_appart * appartements + pro)
+    return r, k_maison / (r + alpha * (1 - r))
 
 
 def population(parquet: Path) -> pd.DataFrame:
@@ -279,7 +327,9 @@ def population(parquet: Path) -> pd.DataFrame:
 
 
 def assembler(onrn: pd.DataFrame, *tables: pd.DataFrame,
-              part_maisons_min: float = PART_MAISONS_MIN) -> pd.DataFrame:
+              part_maisons_min: float = PART_MAISONS_MIN,
+              k_pro: float = RISQUES_PRO_LOGEMENT, **conversion: float) -> pd.DataFrame:
+    """Une ligne par commune du Grand Est ; conversion : k_maison, k_appart, alpha."""
     d = onrn[onrn["code_commune_insee"].str[:2].isin(GRAND_EST)]
     for t in tables:
         d = d.merge(t, on="code_commune_insee", how="left")
@@ -289,13 +339,21 @@ def assembler(onrn: pd.DataFrame, *tables: pd.DataFrame,
         d[p] = d[p].fillna(d.groupby("dep")[p].transform("mean"))
     d["part_mf"] = d["part_moyen"] + d["part_fort"]
     d["log_maisons"] = np.log(d["n_maisons"])
-    d["part_logements_maisons"] = (d["logements_maisons"]
-                                   / d["logements"].where(d["logements"] > 0)).clip(upper=1)
-    r = d["n_annees_reconnues"].where(d["n_annees_reconnues"] > 0)
+    logts = d["maisons_insee"] + d["appartements_insee"]
+    d["part_logements_maisons"] = d["maisons_insee"] / logts.where(logts > 0)
+    pro = k_pro * logts
+    if "risques_pro" in d:
+        print(f"risques professionnels hors fichier, k_P × logements : "
+              f"{(d['risques_pro'].isna() & logts.notna()).sum():,} communes")
+        pro = d["risques_pro"].fillna(pro)
+    d["part_risques_maisons"], d["facteur_maison"] = facteur_maison(
+        d["maisons_insee"], d["appartements_insee"], pro, **conversion)
+    reco = d["n_annees_reconnues"].where(d["n_annees_reconnues"] > 0)
     part = d["part_logements_maisons"]
-    d["tau_obs"] = d["freq_obs"] * N_ANNEES / r
-    d["tau_maison_obs"] = (d["tau_obs"] / part).clip(upper=1)
-    d["tau_maison_centre"] = (d["freq_centre"] * N_ANNEES / r / part).clip(upper=1)
+    d["tau_obs"] = d["freq_obs"] * N_ANNEES / reco
+    d["tau_maison_obs"] = (d["tau_obs"] * d["facteur_maison"]).clip(upper=1)
+    d["tau_maison_centre"] = (d["freq_centre"] * N_ANNEES / reco
+                              * d["facteur_maison"]).clip(upper=1)
     # Communes servant à l'ajustement : taux observé, dénominateur corrigeable.
     d["ajuste"] = d["tau_maison_obs"].notna() & (part >= part_maisons_min)
     d["poids"] = (d["representativite"].map(REPRESENTATIVITE) * d["n_maisons"]
@@ -379,11 +437,15 @@ def decrire(d: pd.DataFrame) -> None:
     villes = d[CIBLE].notna() & ~d["ajuste"]
     print(f"  maisons minoritaires, taux prédit au lieu de l'observé : {villes.sum():,} communes, "
           f"{ma[villes].sum() / ma[reco].sum():.1%} des maisons-années reconnues")
+    k = d[d["ajuste"]]
+    print(f"  facteur risque -> maison K_c des communes ajustées : {_q(k['facteur_maison'], '{:.2f}')}"
+          f" ; pondéré {np.average(k['facteur_maison'], weights=k['poids']):.2f}")
 
     print("\nmédianes par classe ONRN")
     print(d.groupby("classe_onrn").agg(
         communes=("code_commune_insee", "size"), population=("population", "median"),
         maisons=("n_maisons", "median"), part_logements_maisons=("part_logements_maisons", "median"),
+        K=("facteur_maison", "median"),
         R=("n_annees_reconnues", "median"), part_fort=("part_fort", "median"),
     ).reindex([*CLASSES, SANS_CLASSE]).to_string(float_format="{:,.2f}".format))
 
@@ -435,14 +497,40 @@ def main() -> int:
                    help=f"plafond du taux retenu (défaut {TAU_MAX:g})")
     p.add_argument("--formule", default=FORMULE,
                    help=f"covariables du modèle (défaut « {FORMULE} »)")
+    p.add_argument("--insee", type=Path, default=INSEE_LOGEMENT,
+                   help="INSEE base-cc-logement-2022, maisons et appartements par commune")
+    p.add_argument("--alpha", type=float, default=ALPHA,
+                   help="fréquence d'un risque non-maison rapportée à celle d'une maison "
+                        f"(défaut {ALPHA:g})")
+    p.add_argument("--contrats-maison", type=float, default=CONTRATS_MAISON,
+                   help=f"risques assurés par maison (défaut {CONTRATS_MAISON:g})")
+    p.add_argument("--contrats-appartement", type=float, default=CONTRATS_APPARTEMENT,
+                   help=f"risques assurés par appartement (défaut {CONTRATS_APPARTEMENT:g})")
+    p.add_argument("--risques-pro", type=float, default=RISQUES_PRO_LOGEMENT,
+                   help="risques professionnels et agricoles par logement "
+                        f"(défaut {RISQUES_PRO_LOGEMENT:g})")
+    p.add_argument("--etablissements", type=Path, default=None,
+                   help="CSV France entière code_commune_insee, etablissements, exploitations : "
+                        "répartit les risques professionnels et agricoles de la CCR à la place "
+                        "de --risques-pro")
     p.add_argument("--sortie", type=Path, default=SORTIE)
     a = p.parse_args()
     if not a.maisons.exists():
         raise SystemExit(f"{a.maisons} introuvable : lancer d'abord extract_maisons.py")
 
-    d = assembler(lire_onrn(a.onrn, a.borne_ouverte), reconnaissances(a.catnat),
-                  exposition(a.maisons), logements(GRAND_EST), population(a.communes),
-                  part_maisons_min=a.part_maisons_min)
+    lg = logements(a.insee)
+    m, ap = lg["maisons_insee"].sum(), lg["appartements_insee"].sum()
+    pro = RISQUES_PRO_CCR + RISQUES_AGRI_CCR if a.etablissements else a.risques_pro * (m + ap)
+    risques = a.contrats_maison * m + a.contrats_appartement * ap + pro
+    print(f"France (INSEE 2022, {m / (m + ap):.1%} de maisons) : {risques / 1e6:.1f} M de risques "
+          f"reconstitués (CCR 2025 : {RISQUES_CCR / 1e6:.1f} M), "
+          f"dont {a.contrats_maison * m / risques:.1%} en maison")
+    tables = [reconnaissances(a.catnat), exposition(a.maisons), lg, population(a.communes)]
+    if a.etablissements:
+        tables.append(risques_pro(a.etablissements))
+    d = assembler(lire_onrn(a.onrn, a.borne_ouverte), *tables,
+                  part_maisons_min=a.part_maisons_min, k_pro=a.risques_pro,
+                  k_maison=a.contrats_maison, k_appart=a.contrats_appartement, alpha=a.alpha)
     decrire(d)
     specifications = dict(SPECIFICATIONS)
     if a.formule not in specifications.values():
@@ -454,7 +542,9 @@ def main() -> int:
 
     colonnes = ["code_commune_insee", "libelle_commune", "dep", "classe_onrn",
                 "representativite", "n_annees_reconnues", "population", "n_maisons",
-                "part_logements_maisons", "part_moyen", "part_fort", "part_alea_inconnu",
+                "maisons_insee", "appartements_insee", "part_logements_maisons",
+                "part_risques_maisons", "facteur_maison", "part_moyen", "part_fort",
+                "part_alea_inconnu",
                 "freq_obs", "tau_obs", "tau_maison_obs", "tau_maison_pred", "tau_retenu",
                 "source"]
     a.sortie.parent.mkdir(parents=True, exist_ok=True)

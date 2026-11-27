@@ -5,14 +5,19 @@ experiment_name: "swigan_grand_est_400ep_nomask_sim2"
 
 dataset:
   filepath: "Outputs/sim2/Grand_Est/data_train.parquet"
-  # Chronological splits shipped as separate files: train 1960-2021, val 2022-2023,
-  # test 2024-2025. Set both to null to fall back to splitting `filepath` with
-  # train_ratio/val_ratio below, which is what the legacy "Grand Est/" layout needs.
+  # Chronological files as shipped: train 1960-2021, val 2022-2023, test 2024-2025. Set both
+  # to null to fall back to splitting `filepath` with train_ratio/val_ratio below, which is
+  # what the legacy "Grand Est/" layout needs.
   val_filepath: "Outputs/sim2/Grand_Est/data_val.parquet"
   test_filepath: "Outputs/sim2/Grand_Est/data_test.parquet"
-  # The splits are contiguous, so seed val/test with the last `input_steps` months of the
-  # preceding split as SWI history. Those months are only ever fed as context and are never
-  # scored, so the 24-month val and test splits yield 24 samples instead of 16.
+  # Re-cut the three files above along these calendar years -- see config/train_swigan.yaml.
+  split_years:
+    train: [null, 2021]
+    val: [2022, 2023]
+    test: [2024, 2025]
+  # The splits are contiguous, so seed each one after train with the last `input_steps` months
+  # of the preceding split as SWI history. Those months are only ever fed as context and are
+  # never scored, so the 24-month splits yield 24 samples instead of 16.
   carry_context_across_splits: true
   fill_missing_pixels: true
   input_columns:
@@ -201,8 +206,8 @@ train:
 # `trainer.test`. val/generator_rmse is teacher-forced -- one month ahead of eight OBSERVED SWI
 # frames -- so it never sees error compound; this rolls the generator over the whole split on
 # its own predictions, which is the protocol of the paper's Section 5.1 and of
-# run_paper1500_metrics.sh. The val and test splits are 24 months each under the chronological
-# layout above, so `val/rollout_rmse` is a 24-step rollout RMSE over Jan 2022 - Dec 2023.
+# run_paper1500_metrics.sh. The val and test splits are 24 months each under `split_years`
+# above, so `val/rollout_rmse` is a 24-step rollout RMSE over Jan 2022 - Dec 2023.
 # Cost is `num_steps` sequential forward passes of one `num_members`-sized batch per epoch --
 # about two training batches' worth, whatever the grid, since the generator pads to 48x48.
 rollout:
@@ -238,10 +243,9 @@ batchnorm_recalibration:
   seed: 0
 
 logging:
-  # What ModelCheckpoint ranks `save_top_k` on. "val/rollout_rmse" selects on the free-running
-  # error, which is the quantity the paper reports and the one that stops improving first;
-  # "val/generator_rmse_epoch" is the teacher-forced metric rounds 1-12 selected on, and is what
-  # to set this back to when `rollout.enabled` is false.
+  # What ModelCheckpoint ranks `save_top_k` on, and what picks the shipped weights: the best
+  # retained checkpoint is copied to checkpoints/best.ckpt at the end of training and tested --
+  # see config/train_swigan.yaml.
   checkpoint_monitor: "val/rollout_rmse"
   save_checkpoint_every_n_epoch: 5
   save_top_k_checkpoints: 20

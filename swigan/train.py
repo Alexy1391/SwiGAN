@@ -2,14 +2,16 @@
 
 import ast
 import datetime
+import json
 import logging
 import os
-from pathlib import Path
+import re
+import shutil
+from collections.abc import Sequence
 from typing import Any
 
 import hydra
 import numpy as np
-import pandas as pd
 import torch
 from lightning import Trainer
 from lightning.pytorch.callbacks import ModelCheckpoint
@@ -27,29 +29,23 @@ from utils.preprocessing import (
     coerce_comma_decimal_columns,
     dataframe_to_rasters,
     fill_all_missing_pixels,
+    filter_years,
+    read_tabular_files,
 )
 from utils.swi_dataset import build_datasets_from_split_rasters, build_train_val_test_datasets
 
 logger = logging.getLogger(__file__)
 
+# Chronological order of the year-based splits. Each one is seeded with the tail of the one
+# before it when `dataset.carry_context_across_splits` is on.
+YEAR_SPLITS = ("train", "val", "test")
 
-def read_tabular(filepath: str) -> pd.DataFrame:
-    """Read the input dataset from any of the supported tabular formats."""
-    suffix = Path(filepath).suffix
-    if suffix == ".csv":
-        return pd.read_csv(filepath)
-    if suffix == ".tsv":
-        return pd.read_csv(filepath, sep="/t")
-    if suffix == ".parquet":
-        return pd.read_parquet(filepath)
-    raise NotImplementedError(
-        "Unsupported file format for the input dataset. Please provide one of"
-        " the following formats: .csv, .tsv, .parquet."
-    )
+BEST_CHECKPOINT_NAME = "best.ckpt"
+BEST_CHECKPOINT_SUMMARY = "best_checkpoint.json"
 
 
 def load_rasters(
-    filepath: str,
+    filepath: str | Sequence[str],
     dataset_cfg: DictConfig,
     feature_columns: list[str],
     target_column: str,
@@ -57,9 +53,18 @@ def load_rasters(
     map_width: int,
     x_dim_col: str,
     y_dim_col: str,
+    years: tuple[int | None, int | None] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Turn one tabular file into (feature maps, target maps, timestamps, mask)."""
-    input_df = read_tabular(filepath)
+    """Turn one tabular file, or several contiguous ones, into (features, targets, times, mask).
+
+    ``years`` keeps only the calendar years in ``[first, last]`` (inclusive, None = open), which
+    is how the year-based splits are cut out of the concatenated files.
+    """
+    input_df = read_tabular_files(filepath, x_dim_col=x_dim_col, y_dim_col=y_dim_col)
+    if years is not None:
+        input_df = filter_years(input_df, *years)
+        if input_df.empty:
+            raise ValueError(f"No row of {filepath} falls in the years {years}.")
 
     if dataset_cfg["fill_missing_pixels"]:
         logger.info(f"Filling missing pixels in the maps of '{filepath}'...")
@@ -92,15 +97,111 @@ def load_rasters(
     return feature_maps, targets, timestamps, mask
 
 
+def parse_split_years(
+    split_years_cfg: Any,
+) -> dict[str, tuple[int | None, int | None]] | None:
+    """Validate ``dataset.split_years`` and return it as ``{split: (first, last)}``, in order.
+
+    Bounds are inclusive calendar years; only the first split's start and the last split's
+    end may be null (open). The splits must be the ones of ``YEAR_SPLITS``, in that order, and
+    contiguous -- each starting the year after the previous one ends -- since the context
+    carried across splits assumes there is no gap and the bias correction assumes no overlap.
+    """
+    if not split_years_cfg:
+        return None
+    names = list(split_years_cfg)
+    if names != list(YEAR_SPLITS):
+        raise ValueError(
+            f"'dataset.split_years' must list exactly {list(YEAR_SPLITS)} in that order, "
+            f"got {names}."
+        )
+    spans: dict[str, tuple[int | None, int | None]] = {}
+    for position, name in enumerate(names):
+        bounds = list(split_years_cfg[name])
+        if len(bounds) != 2:
+            raise ValueError(f"'dataset.split_years.{name}' must be [first_year, last_year].")
+        first, last = (None if b is None else int(b) for b in bounds)
+        if first is None and position != 0:
+            raise ValueError(f"Only the first split may have an open start, not '{name}'.")
+        if last is None and position != len(names) - 1:
+            raise ValueError(f"Only the last split may have an open end, not '{name}'.")
+        if first is not None and last is not None and first > last:
+            raise ValueError(f"'dataset.split_years.{name}' starts after it ends: {bounds}.")
+        if position > 0:
+            previous_last = spans[names[position - 1]][1]
+            if first != previous_last + 1:
+                raise ValueError(
+                    f"'{name}' must start the year after '{names[position - 1]}' ends "
+                    f"({previous_last + 1}), got {first}: the splits must be contiguous."
+                )
+        spans[name] = (first, last)
+    return spans
+
+
+def _format_years(span: tuple[int | None, int | None]) -> str:
+    first, last = span
+    return f"{'...' if first is None else first}-{'...' if last is None else last}"
+
+
+def export_best_checkpoint(checkpoint_callback: ModelCheckpoint) -> str | None:
+    """Copy the best checkpoint ModelCheckpoint retained to ``best.ckpt`` and describe it.
+
+    "Best" is the lowest value of ``logging.checkpoint_monitor`` -- the free-running
+    ``val/rollout_rmse`` by default -- among the checkpoints the callback considered, i.e. the
+    epochs it saves on (every ``logging.save_checkpoint_every_n_epoch``). The copy sits next to
+    ``last.ckpt`` under a fixed name so that inference, fine-tuning and the evaluation scripts
+    can point at it without knowing its epoch, and ``best_checkpoint.json`` records which epoch
+    it is and its score. Returns the path of the copy, or None when nothing was ranked (a run
+    shorter than the save interval, or a monitor that was never logged).
+    """
+    best_path = checkpoint_callback.best_model_path
+    if not best_path or not os.path.exists(best_path):
+        logger.warning(
+            f"ModelCheckpoint ranked no checkpoint on '{checkpoint_callback.monitor}', so there "
+            f"is no {BEST_CHECKPOINT_NAME} to export; only last.ckpt is available."
+        )
+        return None
+
+    checkpoint_dir = os.path.dirname(best_path)
+    target = os.path.join(checkpoint_dir, BEST_CHECKPOINT_NAME)
+    shutil.copy2(best_path, target)
+
+    score = checkpoint_callback.best_model_score
+    match = re.search(r"epoch=(\d+)", os.path.basename(best_path))
+    summary = {
+        "source": os.path.basename(best_path),
+        "epoch": int(match.group(1)) if match else None,
+        "monitor": checkpoint_callback.monitor,
+        "score": None if score is None else float(score),
+        "mode": checkpoint_callback.mode,
+        "candidates": {
+            os.path.basename(path): float(value)
+            for path, value in sorted(
+                checkpoint_callback.best_k_models.items(), key=lambda item: float(item[1])
+            )
+        },
+    }
+    with open(os.path.join(checkpoint_dir, BEST_CHECKPOINT_SUMMARY), "w") as handle:
+        json.dump(summary, handle, indent=2)
+    logger.info(
+        f"Best checkpoint on '{summary['monitor']}': {summary['source']} "
+        f"(epoch {summary['epoch']}, score {summary['score']}), copied to '{target}'."
+    )
+    return target
+
+
 def build_splits(
     dataset_cfg: DictConfig, train_cfg: DictConfig
 ) -> tuple[dict[str, Any], dict[str, np.ndarray], int, int]:
-    """Build the train/val/test datasets and the training-split standardization statistics.
+    """Build the datasets and the training-split standardization statistics.
 
-    Two layouts are supported. When ``dataset.val_filepath`` and ``dataset.test_filepath``
-    are set, each split is read from its own file and used as-is; otherwise
-    ``dataset.filepath`` is read alone and split chronologically by ``train_ratio`` and
-    ``val_ratio``.
+    Three layouts are supported:
+
+    - ``dataset.val_filepath`` and ``dataset.test_filepath`` set and ``dataset.split_years``
+      set: the three files are concatenated into one chronological frame and re-cut along the
+      calendar years of ``split_years`` into train / val / test, whatever the file boundaries.
+    - the two paths set and ``split_years`` null: each split is read from its own file as-is.
+    - otherwise ``dataset.filepath`` is read alone and split by ``train_ratio`` / ``val_ratio``.
 
     Args:
     ----
@@ -120,7 +221,9 @@ def build_splits(
     map_height, map_width = ast.literal_eval(dataset_cfg["map_dimensions"])
     num_input_steps = train_cfg["input_steps"]
 
-    def read_split(filepath: str) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def read_split(
+        filepath: str | Sequence[str], years: tuple[int | None, int | None] | None = None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         return load_rasters(
             filepath=filepath,
             dataset_cfg=dataset_cfg,
@@ -130,10 +233,12 @@ def build_splits(
             map_width=map_width,
             x_dim_col=x_dim_col,
             y_dim_col=y_dim_col,
+            years=years,
         )
 
     val_filepath = dataset_cfg.get("val_filepath")
     test_filepath = dataset_cfg.get("test_filepath")
+    split_years = parse_split_years(dataset_cfg.get("split_years"))
     history_dropout = {
         "history_dropout_prob": float(train_cfg.get("history_dropout_prob", 0.0)),
         "history_dropout_range": tuple(
@@ -142,18 +247,40 @@ def build_splits(
     }
 
     if val_filepath and test_filepath:
-        # Chronological splits supplied as separate files, e.g. the per-scenario layout under
-        # Outputs/<rcp>/<region>/ where data_train / data_val / data_test are contiguous.
-        logger.info("Loading train, validation and test splits from separate files...")
         maps, targets_by_split, timestamps_by_split, masks = {}, {}, {}, {}
-        for name, path in [
-            ("train", dataset_cfg["filepath"]),
-            ("val", val_filepath),
-            ("test", test_filepath),
-        ]:
-            maps[name], targets_by_split[name], timestamps_by_split[name], masks[name] = read_split(
-                path
+        if split_years is not None:
+            # The files are contiguous, so their concatenation is the whole record, which is
+            # then cut along the configured years instead of along the file boundaries.
+            filepaths = [dataset_cfg["filepath"], val_filepath, test_filepath]
+            logger.info(
+                "Re-cutting the concatenated train/val/test files by year: "
+                + ", ".join(f"{name} {_format_years(span)}" for name, span in split_years.items())
             )
+            for name, span in split_years.items():
+                (
+                    maps[name],
+                    targets_by_split[name],
+                    timestamps_by_split[name],
+                    masks[name],
+                ) = read_split(filepaths, span)
+            order = list(split_years)
+        else:
+            # Chronological splits supplied as separate files, e.g. the per-scenario layout
+            # under Outputs/<rcp>/<region>/ where data_train / data_val / data_test are
+            # contiguous.
+            logger.info("Loading train, validation and test splits from separate files...")
+            for name, path in [
+                ("train", dataset_cfg["filepath"]),
+                ("val", val_filepath),
+                ("test", test_filepath),
+            ]:
+                (
+                    maps[name],
+                    targets_by_split[name],
+                    timestamps_by_split[name],
+                    masks[name],
+                ) = read_split(path)
+            order = ["train", "val", "test"]
 
         for name, split_mask in masks.items():
             if not np.array_equal(split_mask, masks["train"]):
@@ -168,14 +295,16 @@ def build_splits(
             # predicts them, which would cost the 24-month val and test splits a third of their
             # months. The splits are contiguous in time, so prepend the tail of the preceding
             # one: those frames are only ever fed as context, never scored, so no target from
-            # an earlier split leaks into the metrics of a later one.
-            for name, previous in [("val", "train"), ("test", "val")]:
+            # an earlier split leaks into the metrics of a later one. Walked from the last split
+            # back so that every split is extended with its predecessor's own months, never with
+            # context the predecessor itself borrowed.
+            for name, previous in reversed(list(zip(order[1:], order[:-1], strict=True))):
                 for store in (maps, targets_by_split, timestamps_by_split):
                     store[name] = np.concatenate(
                         [store[previous][-num_input_steps:], store[name]], axis=0
                     )
 
-        for name in ("train", "val", "test"):
+        for name in order:
             logger.info(
                 f"Split '{name}': {len(maps[name])} months "
                 f"-> {max(len(maps[name]) - num_input_steps, 0)} samples."
@@ -376,14 +505,15 @@ def main(cfg: DictConfig) -> None:
         f"Initializing checkpoint saver on '{checkpoint_monitor}'. "
         f"Saving checkpoints at {os.path.join(save_dir, 'checkpoints')}"
     )
+    checkpoint_callback = ModelCheckpoint(
+        dirpath=os.path.join(save_dir, "checkpoints"),
+        save_last=True,
+        monitor=checkpoint_monitor,
+        every_n_epochs=logging_cfg["save_checkpoint_every_n_epoch"],
+        save_top_k=logging_cfg["save_top_k_checkpoints"],
+    )
     callbacks = [
-        ModelCheckpoint(
-            dirpath=os.path.join(save_dir, "checkpoints"),
-            save_last=True,
-            monitor=checkpoint_monitor,
-            every_n_epochs=logging_cfg["save_checkpoint_every_n_epoch"],
-            save_top_k=logging_cfg["save_top_k_checkpoints"],
-        ),
+        checkpoint_callback,
         RandomTimeStepMapCallback(
             save_dir=os.path.join(save_dir, "figures"),
             input_statistics=statistics,
@@ -455,8 +585,14 @@ def main(cfg: DictConfig) -> None:
     trainer.fit(model, train, val, ckpt_path=resume_ckpt_path)
     logger.info(f"Training finished in {datetime.datetime.now() - start_time}s..")
 
-    logger.info("Testing model...")
-    trainer.test(model, test)
+    # The weights to evaluate and ship are the best of the checkpoints ModelCheckpoint retained
+    # on the validation monitor, not the last epoch's. Without a ranked checkpoint the test
+    # falls back to the weights in memory, which are the last epoch's.
+    best_checkpoint = export_best_checkpoint(checkpoint_callback)
+    logger.info(
+        f"Testing model ({'best checkpoint' if best_checkpoint else 'last epoch weights'})..."
+    )
+    trainer.test(model, test, ckpt_path=best_checkpoint)
 
 
 if __name__ == "__main__":

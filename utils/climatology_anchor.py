@@ -9,7 +9,7 @@ and the validation offset injects one. ``utils/bias_structure.py`` then measured
 
     bias(window)  =  climate_anom(window)  -  model_offset(weights)
 
-    model offset    where the free-running rollout SETTLES, measured against the 1960-2019
+    model offset    where the free-running rollout SETTLES, measured against the 1960-2021
                     observed climatology it was trained on. A property of the WEIGHTS. Range
                     across the three windows is 0.017-0.117 sd per run: it transfers.
     climate anomaly how far the observations over the scored window sit from that same
@@ -23,23 +23,28 @@ that does, and nothing else.
 THE CORRECTION. Shift every member by ``-w(k) * offset[month(k)]``, where ``offset`` is the model's
 own settled departure from climatology per calendar month and ``w`` ramps the shift in as the
 initial condition decays. By construction the corrected ensemble mean's settled seasonal cycle IS
-the 1960-2019 observed climatology -- that is the anchor, and it is checked numerically below
+the 1960-2021 observed climatology -- that is the anchor, and it is checked numerically below
 rather than asserted. What is left at long lead is then exactly the climate anomaly, which is a
 training-distribution problem (retrain window, trend term), not a calibration one.
 
 WHY THIS IS NOT THE SAME MOVE AGAIN. ``b_mean`` and ``b_crps`` need ``y`` over a calibration
 window; the estimate is only as good as that window's weather, which is what broke. The model
-offset is ``rollout_mean - climatology_1960_2019``, and NEITHER TERM SEES ``swi_u`` OVER THE SCORED
+offset is ``rollout_mean - climatology_1960_2021``, and NEITHER TERM SEES ``swi_u`` OVER THE SCORED
 WINDOW. The first is the model's own forecast, driven by the same bias-adjusted historical/rcp85
 scenario forcings the forecast itself runs on -- those are projection inputs the system has in hand
-by construction, not observations of anything. The second is a fixed 1960-2019 climatology of the
+by construction, not observations of anything. The second is a fixed 1960-2021 climatology of the
 predictand, taken from inside the training split. So the offset is legitimately estimable ON THE
 SCORED ROLLOUT ITSELF, at forecast issue time, with nothing in hand but the weights, the forcings
 and the climatology -- the ``self`` source below. That is not leakage and it is not a free parameter
 fitted to the test set; it is a quantity the forecast system can compute before the forecast
-verifies. The ``val`` and ``oper`` sources estimate the same thing from a rollout that ends before
-the forecast starts, and are scored alongside so the transfer claim is measured rather than argued:
-if ``self`` and ``oper`` agree, the estimate never needed the scored window at all.
+verifies. The ``val`` source estimates the same thing from a rollout that ends before the
+forecast starts, and is scored alongside so the transfer claim is measured rather than argued:
+if ``self`` and ``val`` agree, the estimate never needed the scored window at all.
+
+WINDOWS. Those of ``utils/bias_correction.py``: val 2022-23 (selected the checkpoint), test
+2024-25, against the 1960-2021 training climatology. The figures quoted above were measured
+on earlier windows (val 2020-21, oper 2021-22, test 2023-24), on last.ckpt and against the
+1960-2019 climatology.
 
 WHY YEAR 2 ONLY, AND WHY THE RAMP. ``pred(k) - climatology`` at short lead is mostly SIGNAL: the
 rollout still remembers the initial condition and is supposed to depart from climatology. Removing
@@ -75,7 +80,7 @@ import numpy as np
 import pandas as pd
 from omegaconf import DictConfig
 
-from utils.bias_correction import WINDOWS, offsets, rmse_terms, rollout
+from utils.bias_correction import CALIBRATION, WINDOWS, offsets, rmse_terms, rollout
 from utils.bias_structure import MONTHS, TRAIN_END_YEAR, observed_climatology, window_months
 from utils.ensemble_scores import score
 
@@ -167,7 +172,7 @@ def check_anchor(pred: np.ndarray, months: list[tuple[int, int]], climatology: p
     """Verify the anchor does what it claims: settled cycle onto climatology, nothing before it.
 
     The seasonal/settled form is the one with an exact property to check -- after it, the corrected
-    ensemble mean over year 2 must equal the 1960-2019 climatology month by month, to machine
+    ensemble mean over year 2 must equal the 1960-2021 climatology month by month, to machine
     precision, because that is the definition of the shift and not a fitted outcome. The ramp form
     is checked more loosely for the property that actually matters at short lead: it must leave the
     first month essentially untouched.
@@ -213,10 +218,10 @@ def build_arms(offset: dict[str, np.ndarray], months: list[tuple[int, int]],
     """The scored arms, as (label, per-step shift). Fixed in advance, not chosen by the score.
 
     ``self`` is the operational form: the offset read off the very rollout being corrected, which
-    it may do because no observation enters the estimate. ``oper`` and ``val`` re-estimate the same
-    quantity from an older rollout and exist to show how little it moves. The two reference rows
-    are the failed constant from ``bias_correction.py`` and ``b_oracle``, so this table can be read
-    directly against that one.
+    it may do because no observation enters the estimate. ``val`` re-estimates the same
+    quantity from an older rollout and exists to show how little it moves. The two reference
+    rows are the constant ``bias_correction.py`` estimates on the validation window and
+    ``b_oracle``, so this table can be read directly against that one.
 
     ``b_oracle`` is the best CONSTANT fitted to the test window, which is the ceiling for the
     family ``bias_correction.py`` searched and NOT a ceiling for this one. An anchored arm may
@@ -234,7 +239,7 @@ def build_arms(offset: dict[str, np.ndarray], months: list[tuple[int, int]],
                      anchor_shift(offset["test"], months, profile, seasonal=True)))
     arms.append(("anchor self  const ramp",
                  anchor_shift(offset["test"], months, "ramp", seasonal=False)))
-    for source in ("oper", "val"):
+    for source in (CALIBRATION,):
         arms.append((f"anchor {source:5s} seas  ramp",
                      anchor_shift(offset[source], months, "ramp", seasonal=True)))
     arms.append(("+ b_oracle test, best const", flat * b_test["b_mean"]))
@@ -261,33 +266,33 @@ def report_offsets(offset: dict[str, np.ndarray], b: dict[str, dict[str, float]]
     means = {w: float(np.nanmean(offset[w])) for w in WINDOWS}
     spread = (max(means.values()) - min(means.values())) / target_std
     print(f"  {'THIS estimator, gap to test':26s} "
-          f"val {(means['test'] - means['val']) / target_std:+7.3f} sd    "
-          f"oper {(means['test'] - means['oper']) / target_std:+7.3f} sd    "
+          f"{CALIBRATION} {(means['test'] - means[CALIBRATION]) / target_std:+7.3f} sd    "
           f"full range {spread:6.3f} sd")
     print(f"  {'b_mean, same comparison':26s} "
-          f"val {(b['test']['b_mean'] - b['val']['b_mean']) / target_std:+7.3f} sd    "
-          f"oper {(b['test']['b_mean'] - b['oper']['b_mean']) / target_std:+7.3f} sd")
+          f"{CALIBRATION} {(b['test']['b_mean'] - b[CALIBRATION]['b_mean']) / target_std:+7.3f}"
+          " sd")
     print("  b_mean needs the observations over its window and inherits that window's weather.")
-    print("  This one needs only the weights and a fixed 1960-2019 climatology, so what it")
+    print(f"  This one needs only the weights and a fixed 1960-{TRAIN_END_YEAR} climatology, so "
+          "what it")
     print("  estimates is the model's drift and it holds still. Run-to-run rollout noise is")
     print("  ~0.001 sd on this mean (fp16 inference), well inside the spread above.")
 
 
 def report_windows(runs: dict, months: dict, offset: dict, anom: dict[str, float], key: str,
                    target_std: float) -> dict[str, tuple[dict, dict]]:
-    """Score the same correction on all three windows, and say what that does and does not show.
+    """Score the same correction on every window, and say what that does and does not show.
 
     The test window's climate anomaly (+0.44 sd) and seed 60's drift (-0.44 sd) happen to push the
     same way, so on that window alone removing the drift looks like a large unqualified win.
-    Scoring every window is what separates the correction from that coincidence: ``oper`` has an
-    anomaly of -0.54 sd, where the drift was CANCELLING the error rather than adding to it, and
+    Scoring every window is what separates the correction from that coincidence: on a window whose
+    anomaly has the opposite sign the drift was CANCELLING the error rather than adding to it, and
     anchoring there must be expected to hurt. Reported because it is the honest shape of the
     result, not despite it.
 
     Each row uses the offset taken from the window being scored, so every row is the operational
     protocol rather than a transfer test. Returns the raw and anchored scores per window.
     """
-    print("\n  THE SAME CORRECTION ON ALL THREE WINDOWS  (anchor self seas ramp, offset always")
+    print("\n  THE SAME CORRECTION ON EVERY WINDOW  (anchor self seas ramp, offset always")
     print("  taken from the window being scored, so every row is the operational protocol)")
     print(f"  {'scored window':22s} {'clim anom':>10s} | {'y2 bias raw':>11s} {'y2 anch':>9s} "
           f"{'24m raw':>8s} {'24m anch':>9s} | {'CRPS raw':>9s} {'CRPS anch':>10s} {'CRPS':>7s} "
@@ -313,18 +318,18 @@ def report_windows(runs: dict, months: dict, offset: dict, anom: dict[str, float
     print("  That identity is the correction landing exactly where it was aimed, and it is not")
     print("  fitted: at full weight the corrected settled mean IS climatology, so what is left")
     print("  must be the window's departure from it. Every checkpoint therefore ends on the SAME")
-    print("  three y2 residuals -- which is the proof the removed part was the model's and the")
-    print("  remaining part never was. The 24m columns mix year 2 with year 1, where the ramp is")
-    print("  only partly on, so they converge to nothing in particular; read y2.")
+    print("  y2 residual per window -- which is the proof the removed part was the model's")
+    print("  and the remaining part never was. The 24m columns mix year 2 with year 1, where the")
+    print("  ramp is only partly on, so they converge to nothing in particular; read y2.")
     print("")
-    print("  It is NOT a uniform CRPS win, and that is the honest shape of the result. On test the")
-    print("  weather sat on the same side of climatology as the drift, so removing the drift moves")
-    print(f"  toward the truth. On oper the anomaly is {anom['oper']:+.3f} sd and the drift was")
-    print("  CANCELLING it, so removing it moves away and CRPS rises. The mean anomaly over the")
-    print(f"  three windows is {np.mean(list(anom.values())):+.3f} sd, near enough zero that the")
-    print("  drift is the systematic part and removing it is the right call in expectation. A")
-    print("  drift is real; a cancellation is a coincidence. Fitting the cancellation is what")
-    print("  b_mean did, and why it inverted between seeds.")
+    print("  It need not be a uniform CRPS win, and that is the honest shape of the result. Where")
+    print("  the weather sits on the same side of climatology as the drift, removing the drift")
+    print("  moves toward the truth; where the anomaly has the opposite sign the drift was")
+    print("  CANCELLING it, so removing it moves away and CRPS rises. Anomalies here: " + ", ".join(
+        f"{w} {a:+.3f}" for w, a in anom.items()) + " sd,")
+    print(f"  mean {np.mean(list(anom.values())):+.3f} sd. A drift is real; a cancellation is a")
+    print("  coincidence. Fitting the cancellation is what b_mean did, and why it inverted between")
+    print("  seeds.")
     return window_rows
 
 
@@ -376,7 +381,7 @@ def main(cfg: DictConfig) -> None:
         b = {w: offsets(runs[w][key], runs[w]["truth"]) for w in WINDOWS}
         notes = check_anchor(pred["test"], months["test"], climatology, offset["test"], target_std)
 
-        arms = build_arms(offset, months["test"], b["val"], b["test"], steps)
+        arms = build_arms(offset, months["test"], b[CALIBRATION], b["test"], steps)
         rows = [(label, score_anchored(test_members, test_truth, target_std, shift))
                 for label, shift in arms]
 

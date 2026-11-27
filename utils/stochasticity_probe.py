@@ -31,7 +31,6 @@ from pathlib import Path
 
 import hydra
 import numpy as np
-import pandas as pd
 import torch
 from omegaconf import DictConfig
 
@@ -42,6 +41,7 @@ from utils.preprocessing import (
     coerce_comma_decimal_columns,
     dataframe_to_rasters,
     fill_all_missing_pixels,
+    read_tabular_files,
     standardize_swi_history,
 )
 
@@ -237,14 +237,22 @@ def prepare(cfg: DictConfig) -> dict:
     dataset_cfg, model_cfg = cfg["dataset"], cfg["model"]
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
 
-    filepath = dataset_cfg["filepath"]
-    if Path(filepath).suffix == ".parquet":
-        input_df = pd.read_parquet(filepath)
-    else:
-        input_df = pd.read_csv(filepath)
-
     x_dim_col = dataset_cfg["x_dim_column"] or "x"
     y_dim_col = dataset_cfg["y_dim_column"] or "y"
+    # One file, or a list of contiguous ones (e.g. the train/val/test parquets) read as a single
+    # chronological frame, so that windows on both sides of a file boundary can be seeded.
+    filepath = dataset_cfg["filepath"]
+    input_df = read_tabular_files(
+        filepath if isinstance(filepath, str) else list(filepath),
+        x_dim_col=x_dim_col,
+        y_dim_col=y_dim_col,
+    )
+    # Only the last `input_steps` months before the start are ever read as history, so drop
+    # everything older than two years before it: a frame that starts in 1960 would otherwise be
+    # gap-filled and rasterized month by month for nothing.
+    input_df = input_df.loc[
+        input_df["year"].astype(float) >= float(dataset_cfg["starting_year"]) - 2
+    ].reset_index(drop=True)
     if dataset_cfg["fill_missing_pixels"]:
         input_df = fill_all_missing_pixels(input_df, x_dim_col=x_dim_col, y_dim_col=y_dim_col)
     input_df["mask"] = 1.0 * (input_df.loc[:, "scenario"] != 0)
