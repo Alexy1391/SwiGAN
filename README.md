@@ -68,9 +68,16 @@ For each year and each SWI scenario (observed, or one generated trajectory):
    posterior draws are carried through to the cost. For commune `c` in year `t`:
    `C_ct = τ_ct × Σ_m (t_m × p_d × S_m) × h_ct / h̄`, with `τ_ct = min(τ_c × g_ct / ḡ_c, τ_max)`
    and `τ_max` = 10 %.
-4. **Cost of the year:** the sum of `C_c` with these modulations over the eligible communes,
-   reported per department with posterior intervals. For generated SWI the spread across
-   trajectories is reported as well.
+4. **Recognition.** The SWI criterion makes far more communes eligible than the decrees
+   recognise (4,957 against 829 in Grand Est in 2022): a commune is recognised only if its mayor
+   applies and the interministerial commission accepts. The cost of an eligible commune is
+   therefore weighted by `π = P(recognition | eligibility)`, 0.15 by default
+   (`--p-reconnaissance`), an arbitrary value taken from outside studies. The result is the
+   expected cost; recognition is not drawn commune by commune.
+5. **Cost of the year:** `Σ_c eligible_ct × π_c × C_ct` over the communes, reported per
+   department with posterior intervals, next to the expected number of recognised communes
+   `Σ_c eligible_ct × π_c`. For generated SWI the spread across trajectories is reported as
+   well.
 
 On observed SWI, the per-commune parameters of this formula are written to a table you can edit,
 and frozen values are reused by the next run (see
@@ -605,7 +612,9 @@ The script prints eligibility and cost per year, per variant and per department.
 `pricing/output/cout_secheresse_swi_genere_{trajectoires,synthese,departements,communes}.csv`,
 with the same chain run on observed SWI alongside for the years where it exists.
 `--annee-dommage` chooses the year whose GLM effect sets the cost level, and `--plafond-s` caps the
-intensity at the largest value seen during estimation.
+intensity at the largest value seen during estimation. `--p-reconnaissance` sets the probability
+that an eligible commune is recognised (0.15 by default, 1 to cost every eligible commune); the
+same value applies to every commune, since this script does not read the parameter table.
 
 ### 7. Edit or freeze the cost parameters (optional)
 
@@ -618,6 +627,7 @@ any part of the chain. `cout_secheresse_swi_genere.py` does not read this table.
 communes for Grand Est. Its columns are the terms of
 
 ```text
+cost(t) = Σ_c eligible_ct × π_c × C_ct
 C_ct = τ_ct × Σ_m (t_m × p_d × S_m) × h_ct / h̄
 τ_ct = min(τ_c × g_ct / ḡ_c, τ_max)
 ```
@@ -633,6 +643,7 @@ C_ct = τ_ct × Σ_m (t_m × p_d × S_m) × h_ct / h̄
 | `tau_c`                       | share of houses damaged in a recognised year                                                                                    | `taux_destruction_onrn.py`   | yes           |
 | `tau_max`                     | cap on the share of damaged houses, 10 % by default (`TAU_MAX`)                                                                 | `taux_destruction_onrn.py`   | yes           |
 | `t_m`                         | damage rate of the commune: the houses' `t_m` averaged with floor-area weights, so that `Σ_m t_m p_d S_m = t_m × p_d × surface_plancher_m2` | `glm_taux_dommage.py`        | yes           |
+| `p_reconnaissance`            | `π_c`, probability that the commune is recognised when it is eligible, `--p-reconnaissance` (0.15 by default)                   | this script                  | yes           |
 | `g_sur_gbar_<year>_<variant>` | `g_ct / ḡ_c`, posterior mean, for each year of `--annees` and each variant of `--intensite`                                     | `frequence_secheresse_swi.py` | yes           |
 | `h_sur_hbar_<year>_<variant>` | `h_ct / h̄`, posterior mean, for each year of `--annees` and each variant of `--severite`                                        | `severite_secheresse_swi.py` | yes           |
 | `cout_si_reconnue`            | `C_c` without intensity: `min(τ_c, τ_max) × p_d × t_m × surface_plancher_m2`                                                    | this script                  | no            |
@@ -681,6 +692,9 @@ flags are written back, so a row stays frozen on later runs until you set it bac
 - `tau_c`: `C_c` changes in proportion, and `τ_ct = min(τ_c × g_ct / ḡ_c, τ_max)` uses the new
   value.
 - `tau_max`: the cap for that commune, on `τ_c` in `C_c` and on `τ_ct`.
+- `p_reconnaissance`: the cost of the commune in every year where it is SWI-eligible changes in
+  proportion, in the comparison with ONRN as well (`model × π E`). Costs computed on the
+  recognition decrees (`model × R`) do not use it. A value above 1 stops the run.
 - `g_sur_gbar_<year>_<variant>`: sets the posterior mean of `g_ct / ḡ_c` for that commune, year
   and variant. Each posterior draw is multiplied by the frozen value divided by the recomputed
   mean, so the 90 % interval keeps the model's spread. The cap `τ_max` applies after. `ḡ_c`
@@ -717,6 +731,9 @@ python pricing/cout_secheresse_departements.py --annees 2003 2022 \
   included, until you run without the option.
 - **A cap of 8 % instead of 10 %.** Fill the `tau_max` column with 0.08, then run with
   `--freeze tau_max`.
+- **A recognition probability that depends on the commune.** Fill `p_reconnaissance` (for
+  example higher for large communes, whose mayors apply more often), then run with
+  `--freeze p_reconnaissance`. For one value everywhere, `--p-reconnaissance 0.2` is enough.
 - **Stress one commune in 2022.** On its row, multiply `g_sur_gbar_2022_deficit_iid_seuil` by 1.5
   and set `freeze` to 1. Its other values are frozen at their current level too.
 - **Back to the fitted values.** Set `freeze` back to 0, or empty the edited cells, then run

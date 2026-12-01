@@ -7,12 +7,15 @@ n'est plus l'observé mais celui des cartes d'inférence (`swigan/inference.py`)
     SWI généré (trajectoire k, 2022-2025)
       -> éligibilité de la commune c l'année a      critère SWI, seuils 1 et 2
       -> intensité S_ct (déficit de juin à octobre)  intensite_swi.py
-      -> coût(k, a) = Σ_c éligible × C_c × [τ_ct / τ_c] × [h_ct / h̄]
+      -> coût(k, a) = Σ_c éligible × π × C_c × [τ_ct / τ_c] × [h_ct / h̄]
 
 C_c = τ_c × Σ_m t_m × p_d × S_m est le coût de la commune reconnue (ONRN, GLM du
 taux de dommage, prix au m²), inchangé. τ_ct = min(τ_c × g_ct / ḡ_c, τ_max) et
 h_ct / h̄ sont les modulations de frequence_secheresse_swi.py et de
-severite_secheresse_swi.py, tirage a posteriori par tirage.
+severite_secheresse_swi.py, tirage a posteriori par tirage. π est la
+probabilité qu'une commune éligible soit reconnue (--p-reconnaissance, 0,15
+par défaut), la même pour toutes les communes, comme dans
+cout_secheresse_departements.py ; ce script ne lit pas la table des paramètres.
 
 CE QUI VIENT DU SWI GÉNÉRÉ, ET CE QUI RESTE OBSERVÉ
 ---------------------------------------------------
@@ -46,7 +49,7 @@ Usage : python3 cout_secheresse_swi_genere.py
             [--swi-genere ../Outputs/inference_grand_est_400ep_nomask_rcp85.npy]
             [--grille "../Outputs/rcp_8.5/Grand Est/Grand_Est_2022_2025.parquet"]
             [--intensite deficit_iid_seuil deficit_bym2_seuil] [--severite deficit]
-            [--plafond-s] [--annee-dommage 2024]
+            [--plafond-s] [--annee-dommage 2024] [--p-reconnaissance 0.15]
 """
 
 from __future__ import annotations
@@ -59,9 +62,10 @@ import numpy as np
 import pandas as pd
 
 from cout_secheresse_departements import (CODE, COEFS, DEPARTEMENTS, MAISONS, MODALITES, OUT,
-                                          PRIX, SWI, TAUX, TIRAGES_COUT, charger_swi,
-                                          correspondance, effets_glm, eligibilite_communes,
-                                          lire_tirages, maisons_par_commune, prix_departements)
+                                          P_RECONNAISSANCE, PRIX, SWI, TAUX, TIRAGES_COUT,
+                                          charger_swi, correspondance, effets_glm,
+                                          eligibilite_communes, lire_tirages,
+                                          maisons_par_commune, prix_departements)
 from eligibilite_catnat import (FENETRE_DEFAUT, RANG_5_ANS, RANG_10_ANS, appliquer_seuils,
                                 rangs_glissants)
 from extract_maisons import GRAND_EST
@@ -269,12 +273,18 @@ def main() -> int:
     p.add_argument("--swi", type=Path, default=SWI, help="dossier des parquets SWI du Grand Est")
     p.add_argument("--catnat", type=Path, default=CATNAT_DEFAUT)
     p.add_argument("--annee-dommage", default="2024")
+    p.add_argument("--p-reconnaissance", type=float, default=P_RECONNAISSANCE,
+                   help="probabilité qu'une commune éligible au critère SWI soit reconnue, "
+                        f"appliquée à son coût (défaut {P_RECONNAISSANCE:g} ; 1 : toutes reconnues)")
     p.add_argument("--intensite", nargs="+", default=["deficit_iid_seuil", "deficit_bym2_seuil"])
     p.add_argument("--severite", nargs="+", default=["deficit"])
     p.add_argument("--plafond-s", action="store_true",
                    help="intensité ramenée au maximum observé à l'estimation")
     p.add_argument("--tirages-cout", type=int, default=TIRAGES_COUT)
     a = p.parse_args()
+    if not 0 <= a.p_reconnaissance <= 1:
+        p.error("--p-reconnaissance doit être entre 0 et 1")
+    pi = a.p_reconnaissance
 
     # SWI observé, SWI généré, climatologie fixe.
     swi, mailles = charger_swi(a.swi)
@@ -296,7 +306,7 @@ def main() -> int:
     d = communes_reconnues(a.annee_dommage)
     codes, cout, dep = d[CODE].to_numpy(), d["cout_si_reconnue"].to_numpy(), d["dep"].to_numpy()
     print(f"  {d['n_maisons'].sum():,.0f} maisons dans {len(d):,} communes ; coût si toutes "
-          f"reconnues {_m(cout.sum())} M€")
+          f"reconnues {_m(cout.sum())} M€ ; P(reconnaissance | éligibilité) {pi:g}")
 
     # Scénarios : l'observé (référence) et chaque trajectoire, lus par la même chaîne.
     hist = list(range(DEBUT, FIN + 1))
@@ -343,8 +353,9 @@ def main() -> int:
             base = {"scenario": nom, "annee": an, "mailles_seuil1": int(mj["seuil1"].sum()),
                     "mailles_seuil2": int(mj["seuil2"].sum()),
                     "communes_eligibles": int(e[:, j].sum()), "communes_seuil3": int(s3[:, j].sum()),
+                    "communes_reconnues_attendues": pi * e[:, j].sum(),
                     "swi_min_moyen": mj["swi_min"].mean(), "deficit_moyen": mj["deficit"].mean()}
-            ce = cout * e[:, j]
+            ce = pi * cout * e[:, j]
             for v in variantes:
                 if v == SANS:
                     c = ce[None, :]
@@ -370,7 +381,8 @@ def main() -> int:
     u = g[g["variante"] == SANS].groupby("annee").agg(
         mailles_s1=("mailles_seuil1", "mean"), mailles_s2=("mailles_seuil2", "mean"),
         communes=("communes_eligibles", "mean"), communes_min=("communes_eligibles", "min"),
-        communes_max=("communes_eligibles", "max"), seuil3=("communes_seuil3", "mean"))
+        communes_max=("communes_eligibles", "max"), seuil3=("communes_seuil3", "mean"),
+        reconnues_attendues=("communes_reconnues_attendues", "mean"))
     if OBSERVE in scenarios:
         o = t[(t["scenario"] == OBSERVE) & (t["variante"] == SANS)].set_index("annee")
         u.insert(0, "observé : communes", o["communes_eligibles"])

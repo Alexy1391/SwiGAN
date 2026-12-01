@@ -247,3 +247,6 @@ pricing/dvf/
 *.pdf
 *.html
 *.tar.gz
+
+# Brouillons du mémoire
+memoire/

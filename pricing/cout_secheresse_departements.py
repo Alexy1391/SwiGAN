@@ -8,8 +8,9 @@ Assemble les maillons déjà calculés dans `pricing/` :
     coût d'une maison m         t_m × p_d × S_m glm_taux_dommage.py, prix_m2_departements.py
 
     C_c     = tau_c × Σ_m t_m × p_d × S_m       coût de la commune si elle est reconnue
-    coût(a) = Σ_c éligible(c, a) × C_c
+    coût(a) = Σ_c éligible(c, a) × π_c × C_c
 
+π_c    probabilité qu'une commune éligible soit reconnue (--p-reconnaissance) ;
 tau_c  part des maisons sinistrées une année de reconnaissance (tau_retenu) ;
 t_m    taux de dommage du GLM sécheresse, E[CH_TOT / V], selon le nombre de
        niveaux, la période de construction, l'aléa argile et le département ;
@@ -37,7 +38,25 @@ prix_m2_communes.py. Le seuil 3 (commune à >= 5 ans, limitrophe d'une commune
 éligible) est compté à part, comme les communes « potentiellement éligibles »
 de l'article, et n'entre que dans la variante « avec seuil 3 ».
 
-SWI : `swi_u` des parquets de SwiGAN/Outputs/rcp_8.5/Grand Est (data_train
+RECONNAISSANCE (--p-reconnaissance)
+-----------------------------------
+Le critère SWI rend éligibles bien plus de communes que les arrêtés n'en
+reconnaissent (4 957 contre 829 en 2022, 697 contre 2 en 2023) : il faut aussi
+que le maire dépose une demande et que la commission interministérielle
+l'accepte. Le coût d'une commune éligible est donc pondéré par
+π_c = P(reconnaissance | éligibilité), 0,15 par défaut, valeur arbitraire
+tirée d'études extérieures. C'est l'espérance du coût : la reconnaissance
+n'est pas tirée commune par commune. π_c s'applique à tout ce qui passe par
+l'éligibilité SWI (coût de l'année, variante avec seuil 3, modèle × éligibilité
+SWI 1995-2021), pas à modèle × reconnaissances, où les arrêtés sont connus. Le
+script imprime les communes reconnues attendues, Σ_c éligible × π_c, à côté
+des arrêtés. --p-reconnaissance 1 rend le coût de toutes les communes éligibles.
+Le même π pour toutes les communes ignore leur taille : en 2022, les communes
+éligibles reconnues comptaient 251 maisons en médiane contre 126 pour les
+autres, et 17 % des communes éligibles portaient 34 % de leur coût. La colonne
+p_reconnaissance de la table des paramètres le fait varier par commune.
+
+SWI :`swi_u` des parquets de SwiGAN/Outputs/rcp_8.5/Grand Est (data_train
 1960-2021, data_val 2022-2023, data_test 2024-2025), le SWI observé : la
 fenêtre de 2024 est 1995-2024.
 
@@ -103,11 +122,13 @@ TABLE DES PARAMÈTRES (--parametres, --freeze)
 Chaque run réécrit output/parametres_cout_communes.csv, une ligne par commune,
 avec les paramètres de
 
+    coût(a) = Σ_c éligible(c, a) × π_c × C_ct,
     C_ct = tau_ct × Σ_m (t_m × p_d × S_m) × h_ct / h̄,
     tau_ct = min(tau_c × g_ct / ḡ_c, tau_max)
 
   p_d                     prix au m² appliqué à la commune (celui de son département)
   tau_c, tau_max          taux de destruction et son plafond
+  p_reconnaissance        π_c, probabilité de reconnaissance de la commune éligible
   t_m                     t_m moyen de la commune pondéré par la surface :
                           Σ_m t_m × p_d × S_m = t_m × p_d × surface_plancher_m2
   g_sur_gbar_<an>_<var>   g_ct / ḡ_c, moyenne a posteriori, variante de fréquence <var>
@@ -127,7 +148,8 @@ a posteriori : les tirages de la commune sont multipliés par valeur figée / mo
 recalculée, l'intervalle à 90 % garde leur dispersion. Les colonnes g et h d'années
 ou de variantes absentes du run sont reportées telles quelles. La table précédente
 est copiée dans parametres_cout_communes_precedent.csv avant d'être réécrite.
-Sans tau_max figé, tau_max = 10 % (taux_destruction_onrn.TAU_MAX).
+Sans tau_max figé, tau_max = 10 % (taux_destruction_onrn.TAU_MAX) ; sans
+p_reconnaissance figé, la valeur de --p-reconnaissance.
 
 Prérequis : extract_maisons.py, prix_m2_departements.py, prix_m2_communes.py
 (contours en cache), taux_destruction_onrn.py, glm_taux_dommage.py (table des
@@ -136,6 +158,7 @@ avec --severite, severite_secheresse_swi.py. Aucune donnée de sinistre n'est
 lue ici.
 Usage : python3 cout_secheresse_departements.py [--annees 2024 ...]
                                                 [--annee-dommage 2024]
+                                                [--p-reconnaissance 0.15]
                                                 [--intensite deficit_iid deficit_bym2]
                                                 [--severite deficit sswi] [--plafond-s]
                                                 [--parametres CHEMIN] [--freeze [PARAMETRE ...]]
@@ -179,12 +202,15 @@ ONRN_MOYEN = ROOT / "ONRN_CoutMoyen_SECH_9521.xlsx"
 SORTIE = OUT / "cout_secheresse_{}.csv"
 PARAMETRES = OUT / "parametres_cout_communes.csv"
 # Paramètres scalaires de la table et colonne de `d` qu'ils remplacent quand ils sont figés.
-SCALAIRES = {"p_d": "prix_m2", "tau_c": "tau_retenu", "tau_max": "tau_max", "t_m": "t_m"}
+SCALAIRES = {"p_d": "prix_m2", "tau_c": "tau_retenu", "tau_max": "tau_max", "t_m": "t_m",
+             "p_reconnaissance": "p_reconnaissance"}
 # Paramètres par (année, variante) : une colonne <préfixe><an>_<variante> chacun.
 PREFIXES = {"g_sur_gbar": "g_sur_gbar_", "h_sur_hbar": "h_sur_hbar_"}
 FIGE_VRAI = {"1", "1.0", "true", "vrai", "oui", "yes", "x"}
 
 ANNEE = 2024
+# P(reconnaissance | éligibilité SWI) : valeur arbitraire tirée d'études extérieures.
+P_RECONNAISSANCE = 0.15
 TIRAGES_COUT = 500
 MODELE = "sécheresse"
 LAMBERT_2_ETENDU = "EPSG:27572"
@@ -440,6 +466,8 @@ def modulations(d: pd.DataFrame, elig: pd.DataFrame, reco: pd.DataFrame, annees_
     e_cube = (elig.pivot(index=CODE, columns="annee", values="eligible")
               .reindex(index=codes, columns=annees).fillna(False).to_numpy(dtype=bool))
     cout = d["cout_si_reconnue"].to_numpy()
+    # Coût d'une commune éligible : × π_c ; celui d'une commune reconnue par arrêté reste C_c.
+    cout_e = cout * d["p_reconnaissance"].to_numpy(dtype=float)
     tau = np.nan_to_num(d["tau_retenu"].to_numpy(dtype=float))
     tau_max = d["tau_max"].to_numpy(dtype=float)
     # tau de C_c : tau_c plafonné, comme dans cout_si_reconnue.
@@ -523,21 +551,21 @@ def modulations(d: pd.DataFrame, elig: pd.DataFrame, reco: pd.DataFrame, annees_
             for an in annees_cout:
                 e = d[f"eligible_{an}"].to_numpy()
                 f = facteur(tir, meta, variante, gbar, sev if avec_h else None, an)
-                res[f"{an} (éligibilité SWI)"] = (f * (cout * e)).sum(axis=1)
-                par_commune[f"cout_{an}_{nom.replace(' × ', '_x_')}"] = (f * (cout * e)).mean(axis=0)
+                res[f"{an} (éligibilité SWI)"] = (f * (cout_e * e)).sum(axis=1)
+                par_commune[f"cout_{an}_{nom.replace(' × ', '_x_')}"] = (f * (cout_e * e)).mean(axis=0)
             hist_r = np.zeros(len(tir))
             hist_e = np.zeros(len(tir))
             for j, an in enumerate(historiques):
                 f = facteur(tir, meta, variante, gbar, sev if avec_h else None, an)
                 hist_r += (f * (cout * reconnue[:, j])).sum(axis=1)
-                hist_e += (f * (cout * eligible[:, j])).sum(axis=1)
+                hist_e += (f * (cout_e * eligible[:, j])).sum(axis=1)
             res[f"{DEBUT}-{FIN} × arrêtés"] = hist_r
             res[f"{DEBUT}-{FIN} × éligibilité SWI"] = hist_e
             totaux[nom] = res
-    sans = {f"{an} (éligibilité SWI)": np.array([(cout * d[f"eligible_{an}"]).sum()])
+    sans = {f"{an} (éligibilité SWI)": np.array([(cout_e * d[f"eligible_{an}"]).sum()])
             for an in annees_cout}
     sans[f"{DEBUT}-{FIN} × arrêtés"] = np.array([(cout[:, None] * reconnue).sum()])
-    sans[f"{DEBUT}-{FIN} × éligibilité SWI"] = np.array([(cout[:, None] * eligible).sum()])
+    sans[f"{DEBUT}-{FIN} × éligibilité SWI"] = np.array([(cout_e[:, None] * eligible).sum()])
     return {"sans intensité": sans, **totaux}, par_commune, parametres
 
 
@@ -722,19 +750,22 @@ def par_departement(d: pd.DataFrame, onrn: pd.DataFrame, annees: list[int]) -> p
 
     t = pd.DataFrame({"departement": pd.Series(DEPARTEMENTS), "communes": g.size(),
                       "maisons": g["n_maisons"].sum(), "prix_m2": g["prix_m2"].median()})
+    pi = d["p_reconnaissance"]
     for an in annees:
         t[f"communes_eligibles_{an}"] = g[f"eligible_{an}"].sum()
         t[f"communes_seuil3_{an}"] = g[f"seuil3_{an}"].sum()
+        t[f"communes_reconnues_attendues_{an}"] = somme(pi * d[f"eligible_{an}"])
         t[f"communes_reconnues_{an}"] = g[f"reconnue_{an}"].sum()
         t[f"cout_{an}"] = g[f"cout_{an}"].sum()
         t[f"cout_{an}_reconstruction"] = somme(d[f"cout_{an}"] * COUT_M2 / d["prix_m2"])
         t[f"cout_{an}_avec_seuil3"] = somme(
-            d["cout_si_reconnue"] * (d[f"eligible_{an}"] | d[f"seuil3_{an}"]))
+            pi * d["cout_si_reconnue"] * (d[f"eligible_{an}"] | d[f"seuil3_{an}"]))
     t["cout_si_toutes_reconnues"] = g["cout_si_reconnue"].sum()
     t["communes_annees_reconnues_9521"] = g["n_annees_reconnues"].sum()
     t["communes_annees_eligibles_swi_9521"] = g["n_annees_eligibles_swi"].sum()
     t["modele_x_reconnaissances_9521"] = somme(d["cout_si_reconnue"] * d["n_annees_reconnues"])
-    t["modele_x_eligibilite_swi_9521"] = somme(d["cout_si_reconnue"] * d["n_annees_eligibles_swi"])
+    t["modele_x_eligibilite_swi_9521"] = somme(
+        pi * d["cout_si_reconnue"] * d["n_annees_eligibles_swi"])
     o = onrn.groupby("dep")
     t["onrn_cumul_9521_bas"] = o["cumul_bas"].sum()
     t["onrn_cumul_9521_haut"] = o["cumul_haut"].sum()
@@ -782,6 +813,7 @@ def rapporter(t: pd.DataFrame, cm: pd.DataFrame, annees: list[int]) -> None:
             "€/m²": t["prix_m2"].map("{:,.0f}".format),
             "éligibles": t[f"communes_eligibles_{an}"],
             "seuil 3": t[f"communes_seuil3_{an}"],
+            "reconnues attendues": t[f"communes_reconnues_attendues_{an}"].map("{:,.0f}".format),
             "reconnues (arrêtés)": t[f"communes_reconnues_{an}"],
             "coût": t[f"cout_{an}"].map(_m),
             "reconstruction": t[f"cout_{an}_reconstruction"].map(_m),
@@ -789,6 +821,7 @@ def rapporter(t: pd.DataFrame, cm: pd.DataFrame, annees: list[int]) -> None:
         })
         u.loc["total"] = ["Grand Est", f"{tot['maisons']:,.0f}", "",
                           int(tot[f"communes_eligibles_{an}"]), int(tot[f"communes_seuil3_{an}"]),
+                          f"{tot[f'communes_reconnues_attendues_{an}']:,.0f}",
                           int(tot[f"communes_reconnues_{an}"]), _m(tot[f"cout_{an}"]),
                           _m(tot[f"cout_{an}_reconstruction"]),
                           _m(tot[f"cout_{an}_avec_seuil3"])]
@@ -801,7 +834,7 @@ def rapporter(t: pd.DataFrame, cm: pd.DataFrame, annees: list[int]) -> None:
         "R (comm.-ans)": t["communes_annees_reconnues_9521"].astype(int),
         "E SWI (comm.-ans)": t["communes_annees_eligibles_swi_9521"].astype(int),
         "modèle × R": t["modele_x_reconnaissances_9521"].map(_m),
-        "modèle × E": t["modele_x_eligibilite_swi_9521"].map(_m),
+        "modèle × π E": t["modele_x_eligibilite_swi_9521"].map(_m),
         "ONRN cumul": [f"{_m(b)} - {_m(h)}" for b, h in
                        zip(t["onrn_cumul_9521_bas"], t["onrn_cumul_9521_haut"])],
         "ONRN / an": [f"{_m(b / (FIN - DEBUT + 1))} - {_m(h / (FIN - DEBUT + 1))}" for b, h in
@@ -832,6 +865,9 @@ def main() -> int:
                    help=f"années de sinistre à estimer (défaut {ANNEE})")
     p.add_argument("--annee-dommage", default=str(ANNEE),
                    help=f"année dont l'effet GLM fixe le niveau des coûts (défaut {ANNEE})")
+    p.add_argument("--p-reconnaissance", type=float, default=P_RECONNAISSANCE,
+                   help="probabilité qu'une commune éligible au critère SWI soit reconnue, "
+                        f"appliquée à son coût (défaut {P_RECONNAISSANCE:g} ; 1 : toutes reconnues)")
     p.add_argument("--swi", type=Path, default=SWI, help="dossier des parquets SWI du Grand Est")
     p.add_argument("--catnat", type=Path, default=CATNAT_DEFAUT)
     p.add_argument("--intensite", nargs="+", default=[], metavar="VARIANTE",
@@ -855,6 +891,8 @@ def main() -> int:
     a = p.parse_args()
     if a.severite and not a.intensite:
         p.error("--severite demande --intensite")
+    if not 0 <= a.p_reconnaissance <= 1:
+        p.error("--p-reconnaissance doit être entre 0 et 1")
     inconnus = set(a.freeze or []) - {*SCALAIRES, *PREFIXES}
     if inconnus:
         p.error(f"--freeze : paramètres inconnus {', '.join(sorted(inconnus))} ; "
@@ -908,9 +946,17 @@ def main() -> int:
     surface = d["surface"].where(d["surface"] > 0)
     d["t_m"] = niveau * d["effet_dep"] * d["surface_ponderee"] / surface
     d["tau_max"] = TAU_MAX
+    d["p_reconnaissance"] = a.p_reconnaissance
     figes = valeurs_figees(precedente, d[CODE].to_numpy(), a.freeze)
     for param, col in SCALAIRES.items():
         d[col] = figer(d[col], figes.get(param))
+    if (d["p_reconnaissance"] > 1).any():
+        raise SystemExit(f"{a.parametres} : p_reconnaissance > 1 pour "
+                         f"{int((d['p_reconnaissance'] > 1).sum())} communes")
+    pi = d["p_reconnaissance"]
+    print(f"P(reconnaissance | éligibilité) : "
+          + (f"{pi.iloc[0]:g} pour toutes les communes" if pi.nunique() == 1
+             else f"de {pi.min():g} à {pi.max():g}, moyenne {pi.mean():.3f}"))
     if not a.intensite and any(groupe_parametre(c) in PREFIXES for c in figes):
         print("  sans --intensite, les g_sur_gbar et h_sur_hbar figés ne servent pas")
     d["cout_par_sinistre"] = (d["t_m"] * d["prix_m2"] * surface / d["n_maisons"]
@@ -930,7 +976,8 @@ def main() -> int:
         d[f"eligible_{an}"] = d[CODE].isin(x.loc[x["eligible"], CODE])
         d[f"seuil3_{an}"] = d[CODE].isin(x.loc[x["seuil3"], CODE])
         d[f"reconnue_{an}"] = d[CODE].isin(reco.loc[reco["annee"] == an, CODE])
-        d[f"cout_{an}"] = d["cout_si_reconnue"].where(d[f"eligible_{an}"], 0.0)
+        d[f"cout_{an}"] = (d["p_reconnaissance"] * d["cout_si_reconnue"]).where(
+            d[f"eligible_{an}"], 0.0)
 
     onrn = lire_onrn_couts(ONRN_CUMUL, ONRN_MOYEN)
     t = par_departement(d, onrn, a.annees)
